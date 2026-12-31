@@ -21,9 +21,9 @@ const page = `<!doctype html><title>Form</title><h1>Sign "up" é</h1>
 <p id=out></p><ul><li><a href="/next">Next</a></li><li>Two <b>bold</b> words</li></ul>
 <div style="position:relative"><button id=under>Under</button><div id=cookie-banner class=modal-overlay style="position:absolute;inset:0"></div></div>`;
 
-function connect(t, command, args) {
+function connect(t, command, args, env = {}) {
   const child = spawn(command, args, {
-    env: { ...process.env, BLOODWRIGHT_BROWSER_PATH: browser }, stdio: ['pipe', 'pipe', 'inherit'],
+    env: { ...process.env, BLOODWRIGHT_BROWSER_PATH: browser, ...env }, stdio: ['pipe', 'pipe', 'inherit'],
   });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   t.after(async () => {
@@ -181,7 +181,7 @@ test('native MCP server speaks JSON-RPC and exits with its input', { skip }, asy
   const { tools } = (await server.request('tools/list')).result;
   assert.deepEqual(tools.map(tool => tool.name),
     ['open', 'snapshot', 'click', 'fill', 'type', 'press', 'hover', 'select', 'back', 'forward', 'reload', 'wait',
-      'text', 'eval', 'console', 'network', 'batch', 'close'].map(name => `browser_${name}`));
+      'text', 'eval', 'console', 'network', 'batch', 'close', 'run_trace_start', 'run_trace_stop'].map(name => `browser_${name}`));
   const properties = name => tools.find(tool => tool.name === `browser_${name}`).inputSchema.properties;
   assert.equal(properties('open').profile.type, 'string');
   assert.equal(properties('open').capture.type, 'boolean');
@@ -189,9 +189,69 @@ test('native MCP server speaks JSON-RPC and exits with its input', { skip }, asy
   assert.equal(properties('batch').steps.items.properties.force.type, 'boolean');
   assert.equal(properties('console').clear.type, 'boolean');
   assert.equal(properties('network').clear.type, 'boolean');
+  assert.deepEqual(properties('run_trace_start').path, { type: 'string', minLength: 1 });
+  assert.deepEqual(properties('run_trace_start').redact, { type: 'boolean', default: true });
+  assert.deepEqual(properties('run_trace_start').includeInputValues, { type: 'boolean', default: false });
+  assert.deepEqual(properties('run_trace_stop').session, { type: 'string' });
   assert.equal((await server.call('browser_open', { url: 'about:blank' })).isError, undefined);
   server.child.stdin.end();
   assert.equal((await once(server.child, 'exit'))[0], 0);
+});
+
+test('native MCP traces batched typing and stops the trace on close', { skip, timeout: 30_000 }, async t => {
+  const url = await serve(t);
+  const root = await mkdtemp(join(tmpdir(), 'bloodwright-native-trace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const server = connect(t, resolve(native), ['mcp', '--native'], { BLOODWRIGHT_MCP_OUTPUT_DIR: root });
+  const call = async (action, args) => {
+    const result = await server.call('browser_' + action, args);
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return result.content[0].text;
+  };
+  for (const path of ['../escape.json', join(root, '..', 'escape.json')]) {
+    const invalid = await server.call('browser_run_trace_start', { path });
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.content[0].text, /inside the MCP output directory/);
+  }
+  const path = join(root, 'nested', 'typed.json');
+  assert.deepEqual(JSON.parse(await call('run_trace_start', { path: 'nested/typed.json' })), { session: 'default', path });
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  await call('open', { url, capture: true });
+  const privateText = 'private typed text é';
+  await call('type', { target: '#name', text: privateText, snapshot: 'full' });
+  await call('type', { target: '#name', text: '' });
+  assert.deepEqual(JSON.parse(await call('eval', { expression: 'document.querySelector("#name").value' })), { value: privateText });
+  await call('snapshot');
+  await call('batch', { steps: [
+    { action: 'fill', target: '#name', value: 'private batch value' },
+    { action: 'type', target: '#name', text: 'private batch keys' },
+  ] });
+  await call('console');
+  await call('network');
+  const stopped = JSON.parse(await call('run_trace_stop'));
+  const raw = await readFile(path, 'utf8');
+  assert.doesNotMatch(raw, /private typed text|private batch value|private batch keys|document.querySelector/);
+  const trace = JSON.parse(raw);
+  assert.deepEqual(stopped, { session: 'default', path, events: 8, summary: trace.summary });
+  assert.deepEqual(trace.summary, { totalEvents: 8, actions: 4, succeeded: 8, failed: 0, uncertain: 0 });
+  assert.deepEqual(trace.events.map(event => event.action), ['open', 'type', 'type', 'eval', 'snapshot', 'batch', 'console', 'network']);
+  assert.equal(trace.events[0].changes.titleAfter, 'Form');
+  assert.equal(trace.events[1].input.text, '[REDACTED]');
+  assert.match(trace.events[1].saw.text, /\[REDACTED\]/);
+  assert.equal(trace.events[3].saw.value, '[REDACTED]');
+  assert.equal(trace.events[4].saw.title, 'Form');
+  assert.match(trace.events[4].saw.text, /\[REDACTED\]/);
+  assert.equal(trace.events[4].changes.snapshotChanged, false);
+  assert.deepEqual(trace.events[5].changes.steps.map(step => [step.stepIndex, step.action]), [[0, 'fill'], [1, 'type']]);
+  assert.ok(Date.parse(trace.stoppedAt) >= Date.parse(trace.startedAt));
+  const closed = JSON.parse(await call('run_trace_start', { path: 'closed.json', redact: false, includeInputValues: true }));
+  await call('close');
+  const final = JSON.parse(await readFile(closed.path, 'utf8'));
+  assert.equal(final.events[0].action, 'close');
+  assert.ok(final.stoppedAt);
+  const missing = await server.call('browser_run_trace_stop');
+  assert.equal(missing.isError, true);
+  assert.equal(missing.content[0].text, 'No active run trace: default');
 });
 
 test('native MCP stitches cross-site iframes and routes their refs to the right sessions', { skip, timeout: 30_000 }, async t => {

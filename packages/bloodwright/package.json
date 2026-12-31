@@ -68,10 +68,6 @@
       "types": "./daemon.d.ts",
       "default": "./daemon.js"
     },
-    "./pool": {
-      "types": "./pool.d.ts",
-      "default": "./pool.js"
-    },
     "./mcp": {
       "types": "./mcp.d.ts",
       "default": "./mcp.js"
@@ -117,9 +113,6 @@
     "run-trace.js",
     "daemon.js",
     "daemon.d.ts",
-    "pool.js",
-    "pool.d.ts",
-    "profile-reaper.js",
     "mcp.js",
     "mcp.d.ts",
     "native.js",
