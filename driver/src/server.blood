@@ -22,6 +22,7 @@ priv struct Server {
     engine: str,
     refs: Vec<Ref>,
     baseline: Option<Baseline>,
+    trace: Option<RunTrace>,
     plain_snapshot: bool,
     unsafe_urls: bool,
 }
@@ -262,7 +263,7 @@ priv fn page_info(mut browser: Browser) -> Result<str, str> needs { std.sys.Cloc
 }
 
 // The snapshot as the fields of a JSON object, and its text alone.
-priv struct Snapshot { json: str, text: str }
+priv struct Snapshot { json: str, text: str, fields: str }
 
 priv fn ax_nodes(mut browser: Browser, session_id: str) -> Result<Vec<Node>, str> needs { std.sys.Clock } {
     let response = call_to(mut browser, session_id, "Accessibility.getFullAXTree", "{}")?
@@ -344,15 +345,18 @@ priv fn take_snapshot(mut server: Server, mut browser: Browser, interactive: boo
     let total = tree.total
     server.refs = tree.refs.clone()
     server.baseline = .Some(Baseline { lines: tree.lines.clone(), interactive: interactive, page: browser.profile.clone() })
+    let fields = if need_json || server.trace is .Some(_) {
+        let encoded = q(text)
+        "\"text\":$encoded,\"isDiff\":$is_diff,\"changed\":$changed,\"refsCount\":$count,\"truncated\":false,\"totalNodes\":$total"
+    } else { "" }
     let json = if need_json {
         let info = page_info(mut browser)?
         let head = info[0u64..(info.len - ",\"tabIndex\":0".len)].clone()
-        let encoded = q(text)
-        "{$head,\"text\":$encoded,\"isDiff\":$is_diff,\"changed\":$changed,\"refsCount\":$count,\"truncated\":false,\"totalNodes\":$total}"
+        "{$head,$fields}"
     } else {
         ""
     }
-    .Ok(Snapshot { json: move json, text: move text })
+    .Ok(Snapshot { json: move json, text: move text, fields: move fields })
 }
 
 priv fn settle(mut browser: Browser) needs { std.sys.Clock } {
@@ -505,6 +509,8 @@ priv fn key_identity(c: u32) -> str {
 priv fn type_object(mut browser: Browser, object: RemoteObject, text: str) -> Result<(), str> needs { std.sys.Clock } {
     let id = q(object.id)
     let _ = call_to(mut browser, object.session_id, "DOM.focus", "{\"objectId\":$id}")?
+    let session = if object.session_id == "" { browser.tab.clone() } else { object.session_id.clone() }
+    let ids: Vec<u64> = Vec.new()
     for c in text.chars() {
         let kind = "keyDown"
         let params = ""
@@ -521,9 +527,10 @@ priv fn type_object(mut browser: Browser, object: RemoteObject, text: str) -> Re
             params = "\"key\":$encoded,\"text\":$encoded,$identity"
         }
         browser.dispatched = true
-        let _ = call_to(mut browser, object.session_id, "Input.dispatchKeyEvent", "{$params,\"type\":\"$kind\"}")?
-        let _ = call_to(mut browser, object.session_id, "Input.dispatchKeyEvent", "{$params,\"type\":\"keyUp\"}")?
+        ids.push(send_message(mut browser, "Input.dispatchKeyEvent", "{$params,\"type\":\"$kind\"}", session)?)
+        ids.push(send_message(mut browser, "Input.dispatchKeyEvent", "{$params,\"type\":\"keyUp\"}", session)?)
     }
+    if ids.len() > 0u64 { let _ = wait_for_all(mut browser, ids)? }
     .Ok(())
 }
 
@@ -876,7 +883,8 @@ priv fn check_arguments(args: str, allowed: str, needed: str, blame: str) -> Res
             raw.starts_with("\"") || get_u64(args, ["target"]) is .Some(_)
         } else if key == "timeout" {
             get_u64(args, ["timeout"]) is .Some(_)
-        } else if key == "diff" || key == "interactive" || key == "stopOnError" || key == "force" || key == "capture" || key == "clear" {
+        } else if key == "diff" || key == "interactive" || key == "stopOnError" || key == "force" || key == "capture" || key == "clear" ||
+            key == "redact" || key == "includeInputValues" {
             raw == "true" || raw == "false"
         } else if key == "steps" {
             raw.starts_with("[") && elements(raw).len() <= 64u64
@@ -914,11 +922,21 @@ priv fn validate(tool: str, args: str) -> Result<(), str> {
         "browser_console" => "clear session"
         "browser_network" => "clear session"
         "browser_batch" => "steps stopOnError snapshot interactive session"
-        "browser_close" => "session"
+        "browser_close" | "browser_run_trace_stop" => "session"
+        "browser_run_trace_start" => "path redact includeInputValues session"
         _ => return .Err("Unknown tool: $tool")
     }
-    let needed = if tool == "browser_eval" { "expression" } else if tool == "browser_batch" { "steps" } else { "" }
-    check_arguments(args, allowed, needed, "")
+    let needed = match tool {
+        "browser_eval" => "expression"
+        "browser_batch" => "steps"
+        "browser_run_trace_start" => "path"
+        _ => ""
+    }
+    check_arguments(args, allowed, needed, "")?
+    if tool == "browser_run_trace_start" && get_str(args, ["path"]) == .Some("") {
+        return .Err("Run trace path must be a non-empty file path")
+    }
+    .Ok(())
 }
 
 // Adds `"snapshot":{...}` to an action's result when one was asked for.
@@ -1000,7 +1018,9 @@ priv fn run_action(mut server: Server, mut browser: Browser, action: str, args: 
     }
 }
 
-priv fn run_batch(mut server: Server, mut browser: Browser, args: str, before: str) -> Result<Answer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+priv fn run_batch(mut server: Server, mut browser: Browser, args: str, before: str, mut capture: TraceCapture)
+    -> Result<Answer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
     let baseline = server.baseline.clone()
     let stop = at(args, ["stopOnError"]) != .Some("false")
     let results: Vec<str> = Vec.new()
@@ -1009,10 +1029,20 @@ priv fn run_batch(mut server: Server, mut browser: Browser, args: str, before: s
     let first_error: Option<str> = .None
     let page_before = before.clone()
     let steps = elements(at(args, ["steps"]) ?? "[]")
+    let traced = if capture.input is .Some(input) { elements(at(input, ["steps"]) ?? "[]") } else { Vec.new() }
     for i in 0..steps.len() {
         let step = steps[i].clone()
         let action = get_str(step, ["action"]) ?? ""
+        let span: Option<TraceSpan> = if i < traced.len() {
+            .Some(TraceSpan { timestamp: trace_time(), started: std.sys.Clock.now(), before:
+                if i == 0u64 && before == "" { trace_no_page() } else { trace_page(mut browser, server.baseline) } })
+        } else { .None }
         let answer = run_action(mut server, mut browser, action, step, page_before)
+        if span is .Some(timing) && server.trace is .Some(trace) {
+            let after = trace_page(mut browser, server.baseline)
+            let fields = trace_fields(trace, action, traced[i], timing, after, answer, .None, "")
+            capture.steps.push("{\"stepIndex\":$i,$fields}")
+        }
         page_before = browser.url.clone()
         if !answer.failed {
             results.push(answer.text.clone())
@@ -1040,7 +1070,7 @@ priv fn run_batch(mut server: Server, mut browser: Browser, args: str, before: s
     .Ok(Answer { text: observe(mut server, mut browser, args, baseline, result), failed: false })
 }
 
-priv fn run_tool(mut server: Server, mut browser: Browser, tool: str, args: str, before: str) -> Result<Answer, str>
+priv fn run_tool(mut server: Server, mut browser: Browser, tool: str, args: str, before: str, mut capture: TraceCapture) -> Result<Answer, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
 {
     if tool == "browser_snapshot" {
@@ -1048,9 +1078,10 @@ priv fn run_tool(mut server: Server, mut browser: Browser, tool: str, args: str,
         let interactive = at(args, ["interactive"]) == .Some("true")
         let diff = at(args, ["diff"]) == .Some("true")
         let snapshot = take_snapshot(mut server, mut browser, interactive, diff, baseline, false)?
+        if capture.input is .Some(_) { capture.snapshot = .Some(snapshot.fields.clone()) }
         return .Ok(Answer { text: snapshot.text.clone(), failed: false })
     }
-    if tool == "browser_batch" { return run_batch(mut server, mut browser, args, before) }
+    if tool == "browser_batch" { return run_batch(mut server, mut browser, args, before, mut capture) }
     if tool == "browser_console" || tool == "browser_network" {
         enable_capture(mut browser)?
         let _ = call(mut browser, "Page.getFrameTree", "{}")?
@@ -1089,7 +1120,60 @@ priv fn tool_call(mut server: Server, params: str) -> Result<Answer, str>
     let tool = get_str(params, ["name"]) ?? "(missing name)"
     let args = at(params, ["arguments"]) ?? "{}"
     validate(tool, args)?
+    if tool == "browser_run_trace_start" {
+        if server.trace is .Some(_) { return .Err("Run trace already active: default") }
+        let path = trace_output_path(get_str(args, ["path"]) ?? "")?
+        let trace = trace_start(path, at(args, ["redact"]) != .Some("false"), at(args, ["includeInputValues"]) == .Some("true"))?
+        let output = q(trace.path)
+        server.trace = .Some(move trace)
+        return .Ok(Answer { text: "{\"session\":\"default\",\"path\":$output}", failed: false })
+    }
+    if tool == "browser_run_trace_stop" {
+        let text = stop_server_trace(mut server)?
+        return .Ok(Answer { text: move text, failed: false })
+    }
     if tool == "browser_batch" { check_steps(server, at(args, ["steps"]) ?? "[]")? }
+    let capture = TraceCapture { input: .None, snapshot: .None, steps: Vec.new() }
+    let active = std.mem.take(mut server.trace)
+    let .Some(trace) = move active else { return dispatch_tool(mut server, tool, args, mut capture) }
+    let action = tool[8u64..tool.len].clone()
+    let span = TraceSpan { timestamp: trace_time(), started: std.sys.Clock.now(), before: trace_server_page(mut server) }
+    capture.input = .Some(trace_input(mut trace, action, args))
+    server.trace = .Some(move trace)
+    let answer = dispatch_tool(mut server, tool, args, mut capture)
+    let after = trace_server_page(mut server)
+    let reply = match answer {
+        .Ok(value) => Answer { text: value.text.clone(), failed: value.failed }
+        .Err(message) => tool_error(tool, args, message)
+    }
+    let active = std.mem.take(mut server.trace)
+    if (move active) is .Some(trace) {
+        let steps = if action == "batch" {
+            let list = std.text.join(capture.steps, ",")
+            ",\"steps\":[$list]"
+        } else { "" }
+        let fields = trace_fields(trace, action, capture.input ?? "{}", span, after, reply, capture.snapshot, steps)
+        let saved = trace_record(mut trace, fields, reply)
+        server.trace = .Some(move trace)
+        if tool == "browser_close" {
+            let stopped = stop_server_trace(mut server)
+            let _ = stopped?
+        }
+        if !reply.failed { saved? }
+    }
+    answer
+}
+
+priv fn stop_server_trace(mut server: Server) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(trace) = server.trace else { return .Err("No active run trace: default") }
+    let result = trace_stop(trace)?
+    server.trace = .None
+    .Ok(move result)
+}
+
+priv fn dispatch_tool(mut server: Server, tool: str, args: str, mut capture: TraceCapture) -> Result<Answer, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock }
+{
     if tool == "browser_close" {
         let closed = close_session(mut server)
         return .Ok(Answer { text: "{\"session\":\"default\",\"closed\":$closed}", failed: false })
@@ -1124,7 +1208,7 @@ priv fn tool_call(mut server: Server, params: str) -> Result<Answer, str>
             }
         }
     }
-    let answer = run_tool(mut server, mut browser, tool, args, before)
+    let answer = run_tool(mut server, mut browser, tool, args, before, mut capture)
     let disconnected = match answer {
         .Err(message) => message == "Browser disconnected",
         .Ok(reply) => get_str(reply.text, ["error"]) == .Some("Browser disconnected"),
@@ -1170,11 +1254,23 @@ priv fn tool_list() -> str {
         schema("network", "Read captured browser network requests.", "\"clear\":$flag", ""),
         schema("batch", "Run browser actions in order.", "\"steps\":{\"type\":\"array\",\"maxItems\":64,\"items\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"open\",\"click\",\"fill\",\"type\",\"press\",\"hover\",\"select\",\"back\",\"forward\",\"reload\",\"wait\"]},\"force\":$flag,\"profile\":$text,\"capture\":$flag},\"required\":[\"action\"]}},\"stopOnError\":$flag,$observe", "\"steps\""),
         schema("close", "Close the browser.", "", ""),
+        schema("run_trace_start", "Start a local JSON run trace.", "\"path\":{\"type\":\"string\",\"minLength\":1},\"redact\":{\"type\":\"boolean\",\"default\":true},\"includeInputValues\":{\"type\":\"boolean\",\"default\":false},\"session\":$text", "\"path\""),
+        schema("run_trace_stop", "Finalize the run trace and return its path and summary.", "\"session\":$text", ""),
     ], ",")
 }
 
 priv fn rpc_error(id: str, code: str, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":\"$message\"}}"
+}
+
+priv fn tool_error(tool: str, args: str, message: str) -> Answer {
+    let action = if tool.starts_with("browser_") { tool[8u64..tool.len].clone() } else { "" }
+    let text = if action == "batch" || action_arguments(action) is .Some(_) {
+        let status = outcome(action, args, "", "", false, .Some(message.clone()))
+        let error = q(message)
+        "{\"error\":$error,\"outcome\":$status}"
+    } else { message.clone() }
+    Answer { text: move text, failed: true }
 }
 
 // The reply to one line: a request, a batch of up to 32, or "" when there is nothing to say.
@@ -1221,17 +1317,7 @@ priv fn respond(mut server: Server, line: str) -> str
         let params = at(line, ["params"]) ?? "{}"
         let answer = match tool_call(mut server, params) {
             .Ok(answer) => move answer
-            .Err(message) => {
-                let tool = get_str(params, ["name"]) ?? ""
-                let action = if tool.starts_with("browser_") { tool[8u64..tool.len].clone() } else { "" }
-                let text = if action == "batch" || action_arguments(action) is .Some(_) {
-                    let args = at(params, ["arguments"]) ?? "{}"
-                    let status = outcome(action, args, "", "", false, .Some(message.clone()))
-                    let error = q(message)
-                    "{\"error\":$error,\"outcome\":$status}"
-                } else { message.clone() }
-                Answer { text: move text, failed: true }
-            }
+            .Err(message) => tool_error(get_str(params, ["name"]) ?? "", at(params, ["arguments"]) ?? "{}", message)
         }
         let text = q(answer.text)
         let error = if answer.failed { ",\"isError\":true" } else { "" }
@@ -1242,10 +1328,8 @@ priv fn respond(mut server: Server, line: str) -> str
     "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
 }
 
-priv fn serve(warm: bool, default_engine: str, default_profile: Option<str>) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll }
-{
-    let server = Server {
+priv fn new_server(warm: bool, default_engine: str, default_profile: Option<str>) -> Server needs { std.sys.Env } {
+    Server {
         browser: .None,
         standby: .None,
         warm,
@@ -1254,9 +1338,16 @@ priv fn serve(warm: bool, default_engine: str, default_profile: Option<str>) -> 
         engine: default_engine.clone(),
         refs: Vec.new(),
         baseline: .None,
+        trace: .None,
         plain_snapshot: true,
         unsafe_urls: (std.sys.Env.var("BLOODWRIGHT_MCP_ALLOW_UNSAFE_URLS") ?? "") == "1",
     }
+}
+
+priv fn serve(warm: bool, default_engine: str, default_profile: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll }
+{
+    let server = new_server(warm, default_engine, default_profile)
     if warm { start_standby(mut server) }
     let input = std.bytes.Bytes.new()
     let discarding = false
@@ -1297,16 +1388,84 @@ priv fn serve(warm: bool, default_engine: str, default_profile: Option<str>) -> 
         }
         if n == 0u64 { break }
     }
+    shutdown_server(move server)
+    0
+}
+
+priv fn shutdown_server(move server: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if server.trace is .Some(_) { let _ = stop_server_trace(mut server) }
     let Server { browser, standby, .. } = server
     if (move browser) is .Some(open) { close_browser(move open) }
     if (move standby) is .Some(idle) {
         let Standby { browser: idle_browser, .. } = idle
         close_browser(move idle_browser)
     }
-    0
 }
 
 priv fn too_long() -> str { rpc_error("null", "-32600", "JSON-RPC line exceeds 1 MiB") }
+
+test "native run trace schemas and validation" {
+    let list = tool_list()
+    let tools = elements("[$list]")
+    let names: Vec<str> = Vec.new()
+    for tool in tools { names.push(get_str(tool, ["name"]) ?? "") }
+    assert names.contains("browser_run_trace_start")
+    assert names.contains("browser_run_trace_stop")
+    assert validate("browser_run_trace_start", r#"{"path":"trace.json","redact":false,"includeInputValues":true,"session":"default"}"#).is_ok()
+    assert validate("browser_run_trace_start", "{}").is_err()
+    assert validate("browser_run_trace_start", r#"{"path":""}"#).is_err()
+    assert validate("browser_run_trace_start", r#"{"path":true}"#).is_err()
+    assert validate("browser_run_trace_start", r#"{"path":"trace.json","redact":"true"}"#).is_err()
+    assert validate("browser_run_trace_start", r#"{"path":"trace.json","includeInputValues":null}"#).is_err()
+    assert validate("browser_run_trace_stop", "{}").is_ok()
+    assert validate("browser_run_trace_stop", r#"{"session":"default"}"#).is_ok()
+    assert validate("browser_run_trace_stop", r#"{"session":"other"}"#).is_err()
+    assert validate("browser_run_trace_stop", r#"{"path":"trace.json"}"#).is_err()
+}
+
+test "native run trace lifecycle writes initial, recorded and stopped JSON" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let server = new_server(false, "auto", .None)
+        check_trace_lifecycle(mut server)
+        shutdown_server(move server)
+    }
+}
+
+priv fn check_trace_lifecycle(mut server: Server)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+{
+        let .Ok(uuid) = try std.Uuid.v4() else { assert false; return }
+        let id = uuid.text()
+        let dir = ".bloodwright-trace-test-$id"
+        let start = "{\"name\":\"browser_run_trace_start\",\"arguments\":{\"path\":\"$dir/trace.json\"}}"
+        let stop = "{\"name\":\"browser_run_trace_stop\"}"
+        assert tool_call(mut server, stop) is .Err("No active run trace: default")
+        let .Ok(answer) = tool_call(mut server, start) else { assert false; return }
+        let path = get_str(answer.text, ["path"]) ?? ""
+        let initial = std.sys.Fs.read_text(path) ?? ""
+        assert at(initial, ["version"]) == .Some("1")
+        assert get_str(initial, ["session"]) == .Some("default")
+        assert at(initial, ["startedAt"]) is .Some(_)
+        assert at(initial, ["stoppedAt"]) == .Some("null")
+        assert at(initial, ["redaction", "enabled"]) == .Some("true")
+        assert at(initial, ["redaction", "includeInputValues"]) == .Some("false")
+        assert at(initial, ["events"]) == .Some("[]")
+        assert tool_call(mut server, start) is .Err("Run trace already active: default")
+        assert tool_call(mut server, "{\"name\":\"browser_snapshot\"}") is .Err("No open session: default")
+        let recorded = std.sys.Fs.read_text(path) ?? ""
+        assert at(recorded, ["summary", "failed"]) == .Some("1")
+        let events = elements(at(recorded, ["events"]) ?? "[]")
+        assert events.len() == 1u64
+        assert get_str(events[0u64], ["error"]) == .Some("No open session: default")
+        assert get_str(events[0u64], ["action"]) == .Some("snapshot")
+        let .Ok(finalized) = tool_call(mut server, stop) else { assert false; return }
+        assert at(finalized.text, ["events"]) == .Some("1")
+        let stopped = std.sys.Fs.read_text(path) ?? ""
+        assert get_str(stopped, ["stoppedAt"]) is .Some(_)
+        assert tool_call(mut server, stop) is .Err("No active run trace: default")
+        let .Ok(parent) = try std.path.parent(path) else { assert false; return }
+        assert (try std.sys.Fs.remove_tree(parent)) is .Ok(_)
+}
 
 priv fn send_reply(reply: str) needs { std.sys.Stdio } {
     if reply != "" {
