@@ -1,4 +1,4 @@
-# Bloodwright
+# ![Bloodwright](docs/assets/banner.png)
 
 A fast, low-resource Playwright alternative built for AI agents.
 
@@ -40,7 +40,9 @@ npx bloodwright -s demo snapshot
 npx bloodwright -s demo close
 ```
 
-The session stays open between commands. For an example that acts on snapshot refs and verifies the result, see the [CLI walkthrough](docs/AGENTS.md#cli-walkthrough-observe-act-verify).
+The session stays open between commands. The [CLI walkthrough](docs/AGENTS.md#cli-walkthrough-observe-act-verify) shows how to use snapshot refs to fill in a reviewer’s name, approve a release, and verify the result.
+
+![Bloodwright fills the Reviewer field with Ada Lovelace, clicks Approve release, and reads “Approved by Ada Lovelace” from Chrome.](docs/assets/demo.gif)
 
 ### MCP
 
