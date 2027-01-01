@@ -103,6 +103,7 @@
     "runner-storage.js",
     "runner-config.js",
     "runner-devices.js",
+    "runner-emulation.js",
     "shared-browser.js",
     "playwright-peer.js",
     "test.js",
