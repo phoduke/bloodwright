@@ -14,7 +14,7 @@ import { globUrlMatcher, PageRoutes } from './runner-route.js';
 import { userAgentMetadata } from './runner-emulation.js';
 import { Clock } from './runner-clock.js';
 import { hasFrameSelector, inspectAcrossFrames } from './runner-frames.js';
-import { createHandle, elementHandles, Frame, thrown } from './runner-handles.js';
+import { createHandle, elementHandles, Frame, lostContext, thrown } from './runner-handles.js';
 import { argumentSource, encodeArgument, functionSource, remoteValue } from './runner-serialize.js';
 
 function buildMotionTrackerSource(ev) {
@@ -1946,7 +1946,7 @@ export class Page extends DirectPage {
           });
         } catch (error) {
           if (this.#isoContextId === contextId) this.#isoContextId = undefined;
-          if (!attempt && /Could not find object with given id|Cannot find context with|Execution context was destroyed/.test(error.message)) {
+          if (!attempt && lostContext.test(error.message)) {
             continue;
           }
           throw error;
@@ -1976,7 +1976,7 @@ export class Page extends DirectPage {
         });
       } catch (error) {
         if (this.#inspector === inspector) this.#inspector = undefined;
-        if (attempt || !/Could not find object with given id|Cannot find context with|Execution context was destroyed/.test(error.message)) {
+        if (attempt || !lostContext.test(error.message)) {
           throw error;
         }
         continue;
