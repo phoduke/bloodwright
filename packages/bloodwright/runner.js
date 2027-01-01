@@ -1,6 +1,6 @@
 import { AsyncLocalStorage, createHook } from 'node:async_hooks';
 import { fork } from 'node:child_process';
-import { on, once } from 'node:events';
+import { EventEmitter, on, once } from 'node:events';
 import { readdir, realpath, stat } from 'node:fs/promises';
 import nodeModule, { register } from 'node:module';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -9,7 +9,9 @@ import { MessageChannel } from 'node:worker_threads';
 import { launchDirect } from './direct.js';
 import { shareBrowser, sharedBrowserClient } from './shared-browser.js';
 import { operationTimeout } from './launcher.js';
-import { DownloadStore, expect as pageExpect, initScriptSource, Page } from './runner-page.js';
+import { filterCookies, fromProtocolCookie, toProtocolCookie } from './runner-cookies.js';
+import { closedMessage, waitForEvent } from './runner-events.js';
+import { checkHeaders, DownloadStore, expect as pageExpect, initScriptSource, Page } from './runner-page.js';
 import { Routes } from './runner-route.js';
 import { APIRequestContext, createRequestContext, request } from './runner-request.js';
 import { applyStorageState, saveStorageState } from './runner-storage.js';
@@ -484,14 +486,29 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
   const scripts = [];
   const grantedPermissions = new Map();
   let granting = Promise.resolve();
-  let offline, primary, routesTouched = false;
-  let closing;
+  let offline, primary, touched = false;
+  let closing, closeReason;
   let requestContext;
   let opened = 0;
-  const context = {
+  settings.navigationTimeout ??= settings.timeout;
+  const restoredOrigins = new Set();
+  const storageOrigins = () => new Set([...restoredOrigins, ...[...pages].flatMap(page => page.sessionInfo().origins)]);
+  const createStoragePage = () => Page.create(client, browserContextId, settings, getScope);
+  const assertOpen = () => { if (closing) throw new Error(closedMessage(closeReason)); };
+  const context = Object.defineProperties(new EventEmitter(), Object.getOwnPropertyDescriptors({
     browser: () => browserValue,
+    pages: livePages,
+    isClosed: () => Boolean(closing),
+    setDefaultTimeout(timeout) { settings.timeout = timeout; },
+    setDefaultNavigationTimeout(timeout) { settings.navigationTimeout = timeout; },
+    async waitForEvent(event, options = {}) {
+      const { predicate, timeout = settings.timeout, signal } = typeof options === 'function' ? { predicate: options } : options;
+      const closed = () => new Error(closedMessage(closeReason));
+      if (closing) throw closed();
+      return waitForEvent(context, event, { predicate, timeout, signal, scope: getScope()?.signal, failures: [[context, 'close', closed]] }).promise;
+    },
     get request() {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       return requestContext ??= new APIRequestContext(settings, undefined, {
         get: async () => (await client.send('Storage.getCookies', { browserContextId })).cookies
           .map(cookie => ({ ...cookie, domain: cookie.domain.toLowerCase() })),
@@ -500,7 +517,7 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
       }, () => getScope()?.signal);
     },
     async newPage() {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       if (ownsPage && opened) throw new Error('Please use browser.newContext()');
       const first = opened++ === 0;
       const page = first && slot
@@ -510,7 +527,7 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
       if (first) primary = page;
       if (closing) {
         page.dispose();
-        throw new Error('Browser context is closed');
+        assertOpen();
       }
       pages.add(page);
       page.context = () => context;
@@ -531,12 +548,12 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
       return page;
     },
     async setOffline(value) {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       offline = Boolean(value);
       await Promise.all(livePages().map(page => page.setOffline(offline)));
     },
     async grantPermissions(permissions, { origin } = {}) {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       const key = origin === undefined ? undefined : new URL(origin).origin;
       const requested = permissions.map(permission => {
         if (!permissionTypes.has(permission)) throw new Error('Unknown permission: ' + permission);
@@ -552,16 +569,58 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
     },
     async addInitScript(script, arg) {
       const source = await initScriptSource(script, arg);
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       scripts.push(source);
       await Promise.all(livePages().map(page => page.addInitScript(source)));
     },
-    route: (...args) => { routesTouched = true; return routes.route(...args); },
-    unroute: (...args) => { routesTouched = true; return routes.unroute(...args); },
-    unrouteAll: () => { routesTouched = true; return routes.unrouteAll(); },
-    storageState: options => saveStorageState(client, browserContextId, pages, options),
+    route: (...args) => { touched = true; return routes.route(...args); },
+    unroute: (...args) => { touched = true; return routes.unroute(...args); },
+    unrouteAll: () => { touched = true; return routes.unrouteAll(); },
+    async clearPermissions() {
+      assertOpen();
+      const operation = granting.then(async () => {
+        grantedPermissions.clear();
+        await client.send('Browser.resetPermissions', { browserContextId });
+      });
+      granting = operation.catch(() => {});
+      return operation;
+    },
+    async setExtraHTTPHeaders(headers) {
+      assertOpen();
+      touched = true;
+      settings.extraHTTPHeaders = checkHeaders(headers);
+      await Promise.all(livePages().map(page => page.updateExtraHeaders()));
+    },
+    async setHTTPCredentials(credentials) {
+      assertOpen();
+      touched = true;
+      settings.httpCredentials = credentials ?? undefined;
+      await Promise.all(livePages().map(page => page.routing.update()));
+    },
+    async storageState(options) {
+      assertOpen();
+      return saveStorageState(client, browserContextId,
+        { pages: livePages(), origins: storageOrigins(), createPage: createStoragePage }, options);
+    },
+    async setStorageState(state) {
+      assertOpen();
+      touched = true;
+      await Promise.all(livePages().map(page => page.clearCache()));
+      const origins = await applyStorageState(client, browserContextId, createStoragePage, state, { replace: storageOrigins() });
+      restoredOrigins.clear();
+      for (const origin of origins) restoredOrigins.add(origin);
+    },
+    async cookies(urls) {
+      assertOpen();
+      const { cookies } = await client.send('Storage.getCookies', { browserContextId });
+      return filterCookies(cookies.map(fromProtocolCookie), urls);
+    },
+    async addCookies(cookies) {
+      assertOpen();
+      await client.send('Storage.setCookies', { browserContextId, cookies: cookies.map(toProtocolCookie) });
+    },
     async clearCookies({ name, domain, path } = {}) {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       if (name === undefined && domain === undefined && path === undefined) {
         await client.send('Storage.clearCookies', { browserContextId });
         return;
@@ -576,26 +635,33 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
       }));
       if (expired.length) await client.send('Storage.setCookies', { browserContextId, cookies: expired });
     },
-    close() {
+    close({ reason } = {}) {
+      closeReason ??= reason;
       return closing ??= (async () => {
         await requestContext?.dispose();
-        for (const page of pages) page.dispose();
+        for (const page of pages) {
+          page.closeReason ??= reason;
+          page.dispose();
+        }
         try {
-        if (!isDisconnected?.()) await client.send('Target.disposeBrowserContext', { browserContextId });
-      }
-        finally {
+          if (!isDisconnected?.()) await client.send('Target.disposeBrowserContext', { browserContextId });
+        } finally {
           activeDownloads.delete(downloads);
           try { await downloads.close(); }
-        finally { onClosed?.(context); }
+          finally {
+            onClosed?.(context);
+            context.emit('close', context);
+          }
         }
         checkErrors([...pages].flatMap(page => page.routing.errors));
       })();
     },
-  };
+    async [Symbol.asyncDispose]() { await context.close(); },
+  }));
   if (settings.storageState !== undefined) {
     try {
-      await applyStorageState(client, browserContextId,
-        () => Page.create(client, browserContextId, settings, getScope), settings.storageState);
+      const origins = await applyStorageState(client, browserContextId, createStoragePage, settings.storageState);
+      for (const origin of origins) restoredOrigins.add(origin);
     }
     catch (error) {
       await context.close().catch(() => {});
@@ -603,7 +669,7 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
     }
   }
   return { context, browserContextId, client, getPrimary: () => primary,
-    canRecycle: () => !closing && opened === 1 && !requestContext && !routesTouched && !scripts.length && !grantedPermissions.size && offline === undefined
+    canRecycle: () => !closing && opened === 1 && !requestContext && !touched && !scripts.length && !grantedPermissions.size && offline === undefined
       && Boolean(primary?.isRecyclable()) && primary.routing.errors.length === 0 };
 }
 
