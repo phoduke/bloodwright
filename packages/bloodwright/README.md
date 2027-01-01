@@ -148,6 +148,7 @@ With multiple workers and a config file, tests in each spec stay together unless
 The supported subset includes:
 
 - Page: `emulateMedia` (`colorScheme`, `reducedMotion`, `media`), `viewportSize`, `setViewportSize`, `addInitScript`, `waitForFunction`, `mouse`, and `keyboard.press`, `down`, `up`, `type`, and `insertText`.
+- Frames: `page.mainFrame()`, `page.frames()`, `frame.evaluate()`, and `frame.evaluateHandle()` for functions that return a DOM node, whose handle has `contentFrame()`. This is enough for `@axe-core/playwright`.
 - Routing: `page.route()` and `context.route()` accept globs, regexes, or URL predicates. Handlers can `fulfill()`, `continue()`, `abort()`, or `fallback()`. Remove them with `unroute()` or `unrouteAll()`.
 - Storage state: `context.storageState({ path })` captures cookies and local storage from open pages. Restore state from an object or file with `browser.newContext({ storageState })`, `test.use({ storageState })`, or config `use.storageState`. IndexedDB and session storage are not included.
 - Clock: `page.clock.install`, `fastForward`, `runFor`, `pauseAt`, `resume`, `setFixedTime`, and `setSystemTime`. The fake clock persists across page navigations.

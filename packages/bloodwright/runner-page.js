@@ -1274,22 +1274,89 @@ async function callElement(page, objectId, fn, arg, sessionId) {
 export class ElementHandle {
   #page;
   #objectId;
+  #frame;
+  #sessionId;
 
-  constructor(page, objectId) {
+  constructor(page, objectId, frame = page.mainFrame(), sessionId) {
     this.#page = page;
     this.#objectId = objectId;
+    this.#frame = frame;
+    this.#sessionId = sessionId;
   }
 
-  evaluate(fn, arg) {
-    if (!this.#objectId) return Promise.reject(new Error('ElementHandle is disposed'));
-    return callElement(this.#page, this.#objectId, fn, arg);
+  asElement() { return this; }
+
+  async evaluate(fn, arg) {
+    if (!this.#objectId) throw new Error('ElementHandle is disposed');
+    return callElement(this.#page, this.#objectId, fn, arg, this.#sessionId);
+  }
+
+  /** The frame inside an iframe element, or null for another element. */
+  async contentFrame() {
+    if (!this.#objectId) throw new Error('ElementHandle is disposed');
+    const { node } = await this.#page.sendTo(this.#sessionId, 'DOM.describeNode', { objectId: this.#objectId });
+    return node.frameId && /^I?FRAME$/i.test(node.nodeName) ? this.#page.childFrame(node.frameId, this.#frame) : null;
   }
 
   async dispose() {
     if (!this.#objectId) return;
     const objectId = this.#objectId;
     this.#objectId = undefined;
-    await this.#page.release(objectId);
+    await this.#page.release(objectId, this.#sessionId);
+  }
+}
+
+/** A frame of a page. It keeps its identity while it navigates. */
+export class Frame {
+  #page;
+  #id;
+  #parent;
+  #url = '';
+  #name = '';
+  #detached = false;
+
+  constructor(page, id, parent = null) {
+    this.#page = page;
+    this.#id = id;
+    this.#parent = parent;
+  }
+
+  page() { return this.#page; }
+  parentFrame() { return this.#parent; }
+  childFrames() { return this.#page.frames().filter(frame => frame.parentFrame() === this); }
+  url() { return this.#parent ? this.#url : this.#page.url(); }
+  name() { return this.#name; }
+  isDetached() { return this.#detached || this.#page.isClosed(); }
+
+  navigated({ url, urlFragment = '', name }) {
+    this.#url = url + urlFragment;
+    if (name !== undefined) this.#name = name;
+  }
+  detach() { this.#detached = true; }
+
+  /** The CDP session of the frame's process, and its main world unless that is the session's default. */
+  async target() {
+    if (!this.#parent) return {};
+    return poll(async () => {
+      if (this.isDetached()) throw new Error('Frame was detached');
+      // A navigation can move the frame to another process.
+      const own = (await this.#page.oopifSessions()).find(({ frameId }) => frameId === this.#id);
+      if (own) return { sessionId: own.sessionId };
+      const { sessionId } = await this.#parent.target();
+      const contextId = await this.#page.getFrameDefaultContextId(sessionId, this.#id);
+      return contextId === undefined ? undefined : { sessionId, contextId };
+    }, this.#page.options.timeout, 'Timed out waiting for the frame to load', this.#page.signal);
+  }
+
+  async evaluate(expression, arg) { return this.#page.evaluateIn(await this.target(), expression, arg); }
+
+  /** Supports functions that return a DOM node. */
+  async evaluateHandle(expression, arg) {
+    const target = await this.target();
+    const result = await this.#page.evaluateIn(target, expression, arg, true);
+    if (result.subtype === 'node') return new ElementHandle(this.#page, result.objectId, this, target.sessionId);
+    if (result.objectId) await this.#page.release(result.objectId, target.sessionId);
+    throw new Error('evaluateHandle supports only functions that return a DOM node');
   }
 }
 
@@ -1432,6 +1499,7 @@ export class Page extends DirectPage {
   #isoContextId;
   #isoCreating;
   #frameContexts = new Map();
+  #childFrames = new Map();
   #childRuntimeEnabled = new Set();
   #network;
   #requests = new Map();
@@ -1480,6 +1548,7 @@ export class Page extends DirectPage {
         this.#inspector = undefined;
         if (inspector) void inspector.then(id => this.release(id), () => {});
       }
+      this.#trackFrames(method, params);
       if (method === 'Page.lifecycleEvent' && params.name === 'init') {
         const main = params.frameId === this.sessionInfo().frameId;
         for (const [id, request] of this.#requests) {
@@ -1550,6 +1619,7 @@ export class Page extends DirectPage {
         }),
       });
     });
+    this.on('frameprotocol', (method, params) => this.#trackFrames(method, params));
     Object.assign(this.keyboard, {
       insertText: text => this.send('Input.insertText', { text }),
       type: async (text, { delay: pause = 0, signal = this.signal } = {}) => {
@@ -1561,6 +1631,51 @@ export class Page extends DirectPage {
       },
     });
   }
+
+  #trackFrames(method, params) {
+    if (method === 'Page.frameAttached') {
+      const parent = this.#childFrames.get(params.parentFrameId)
+        ?? (params.parentFrameId === this.sessionInfo().frameId ? this.mainFrame() : undefined);
+      if (parent) this.childFrame(params.frameId, parent);
+    } else if (method === 'Page.frameNavigated') {
+      const frame = params.frame.id === this.sessionInfo().frameId ? this.mainFrame() : this.#childFrames.get(params.frame.id);
+      if (!frame) return;
+      for (const child of frame.childFrames()) this.#detachFrame(child);
+      frame.navigated(params.frame);
+    } else if (method === 'Page.navigatedWithinDocument') {
+      this.#childFrames.get(params.frameId)?.navigated({ url: params.url });
+    } else if (method === 'Page.frameDetached' && params.reason !== 'swap') {
+      const frame = this.#childFrames.get(params.frameId);
+      if (frame) this.#detachFrame(frame);
+    }
+  }
+
+  async frameAttached(sessionId, frameId) {
+    await this.client.send('Page.enable', {}, sessionId);
+    const { frameTree } = await this.client.send('Page.getFrameTree', {}, sessionId);
+    const add = ({ frame, childFrames = [] }, parent) => {
+      const known = parent ? this.childFrame(frame.id, parent) : this.#childFrames.get(frameId);
+      known?.navigated(frame);
+      if (known) for (const child of childFrames) add(child, known);
+    };
+    add(frameTree);
+  }
+
+  #detachFrame(frame) {
+    for (const child of frame.childFrames()) this.#detachFrame(child);
+    for (const [id, known] of this.#childFrames) if (known === frame) this.#childFrames.delete(id);
+    frame.detach();
+  }
+
+  childFrame(id, parent) {
+    let frame = this.#childFrames.get(id);
+    if (!frame) this.#childFrames.set(id, frame = new Frame(this, id, parent));
+    return frame;
+  }
+
+  createMainFrame() { return new Frame(this); }
+  frames() { return [this.mainFrame(), ...this.#childFrames.values()]; }
+  evaluateHandle(expression, arg) { return this.mainFrame().evaluateHandle(expression, arg); }
 
   get clock() { return this.#clock; }
   get signal() { return this.getScope()?.signal; }
@@ -1788,13 +1903,16 @@ export class Page extends DirectPage {
     this.emit('close', this);
   }
 
-  async evaluate(expression, arg) {
+  evaluate(expression, arg) { return this.evaluateIn({}, expression, arg); }
+
+  async evaluateIn({ sessionId, contextId }, expression, arg, handle = false) {
     expression = typeof expression === 'function' ? scriptSource(expression, arg) : '(0, eval)(' + JSON.stringify(expression) + ')';
-    const { result, exceptionDetails } = await this.send('Runtime.evaluate', {
-      expression: '(' + evaluationResult + ')(' + expression + ')', awaitPromise: true, returnByValue: true, userGesture: true,
+    const { result, exceptionDetails } = await this.sendTo(sessionId, 'Runtime.evaluate', {
+      expression: handle ? expression : '(' + evaluationResult + ')(' + expression + ')',
+      contextId, awaitPromise: true, returnByValue: !handle, userGesture: true,
     });
     if (exceptionDetails) throw thrown(exceptionDetails);
-    return decode(result);
+    return handle ? result : decode(result);
   }
 
   async #installInspector() {
