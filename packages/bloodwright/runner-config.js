@@ -8,6 +8,7 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { devices } from './runner-devices.js';
+import { checkSettings } from './runner-options.js';
 import { globPattern } from './runner-route.js';
 
 const names = ['ts', 'mts', 'js', 'mjs', 'cjs'].map(ext => 'playwright.config.' + ext);
@@ -83,11 +84,13 @@ export function projectOptions(config, root, selected, specPattern) {
   const { webServer } = config;
   const defaultBaseURL = webServer && typeof webServer === 'object' && !Array.isArray(webServer)
     && webServer.port && !webServer.url ? `http://localhost:${webServer.port}` : undefined;
-  const projects = (config.projects ?? [{}]).filter(project => !selected?.length || selected.some(name => {
+  const projects = (config.projects ?? [{}]).filter(project => selected?.length ? selected.some(name => {
     if (!project.name) return false;
     return globPattern(name.toLowerCase()).test(project.name.toLowerCase());
-  }));
+  }) : project.default !== false);
   if (selected?.length && !projects.length) throw new Error('No projects matched: ' + selected.join(', '));
+  const withoutEffect = checkSettings(config, projects);
+  if (withoutEffect.length) console.warn('bloodwright test ignores these config settings: ' + withoutEffect.join(', '));
   return projects.map(project => {
     const match = fileFilter(project.testMatch ?? config.testMatch, file => specPattern.test(file));
     const ignore = fileFilter(project.testIgnore ?? config.testIgnore, () => false);
