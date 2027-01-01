@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -171,6 +172,97 @@ test('locator selector options constrain matches before finding descendants', li
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
 });
 
+test('page.waitForResponse matches by URL, glob, RegExp and predicate and reads bodies lazily', live, async t => {
+  const openStreams = new Set();
+  const server = createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<script src="/a.js"></script><script src="/b.js"></script>');
+    } else if (req.url === '/a.js' || req.url === '/b.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end('// ' + req.url);
+    } else if (req.url === '/data') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    } else if (req.url === '/data-other') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"other":true}');
+    } else if (req.url === '/stream') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.write('partial');
+      openStreams.add(res);
+      res.on('close', () => openStreams.delete(res));
+    } else {
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.end('missing');
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const res of openStreams) res.destroy();
+    server.close();
+  });
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { test } from '@playwright/test';
+    test('waitForResponse', async ({ page }) => {
+      let getBodyCalls = 0;
+      const origSend = page.send.bind(page);
+      page.send = (method, params) => {
+        if (method === 'Network.getResponseBody') getBodyCalls++;
+        return origSend(method, params);
+      };
+      const firstResponse = page.waitForEvent('response', r => r.url() === '${origin}/');
+      await page.goto('${origin}/');
+      assert.equal((await firstResponse).status(), 200);
+      await page.waitForTimeout(100);
+      assert.equal(getBodyCalls, 1);
+
+      const byUrl = page.waitForResponse('${origin}/data');
+      await page.evaluate(() => fetch('/data-other').then(r => r.text()));
+      assert.equal(await page.evaluate(() => fetch('/data').then(r => r.status)), 200);
+      const response = await byUrl;
+      assert.equal(response.url(), '${origin}/data');
+      assert.equal(response.status(), 200);
+      assert.equal(response.ok(), true);
+      assert.equal(response.headers()['content-type'], 'application/json');
+      assert.equal(await response.headerValue('Content-Type'), 'application/json');
+      assert.equal(getBodyCalls, 1);
+      assert.deepEqual(await response.json(), { ok: true });
+      assert.equal(getBodyCalls, 2);
+
+      const byGlob = page.waitForResponse('**/data-other');
+      await page.evaluate(() => fetch('/data-other').then(r => r.text()));
+      assert.equal((await byGlob).url(), '${origin}/data-other');
+
+      const byPattern = page.waitForResponse(/data/g);
+      await page.evaluate(() => fetch('/data').then(r => r.text()));
+      assert.equal((await byPattern).status(), 200);
+
+      const byPredicate = page.waitForResponse(r => r.url().endsWith('/data') && r.status() === 200);
+      await page.evaluate(() => fetch('/data').then(r => r.text()));
+      assert.equal(await (await byPredicate).text(), '{"ok":true}');
+
+      // Unawaited timeout must not trigger an unhandled rejection.
+      void page.waitForResponse('${origin}/never', { timeout: 50 });
+      await assert.rejects(page.waitForResponse('${origin}/never', { timeout: 200 }), /Timed out waiting for event: response/);
+      assert.throws(() => page.waitForResponse(42), /waitForResponse expects/);
+    });
+
+    test('streaming response body rejects on page close', async ({ page }) => {
+      await page.goto('${origin}/');
+      const wait = page.waitForResponse('**/stream');
+      void page.evaluate(() => fetch('/stream')).catch(() => {});
+      const res = await wait;
+      const bodyPromise = res.text();
+      await page.close();
+      await assert.rejects(bodyPromise, /Response body is unavailable/);
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /2 passed, 0 failed, 0 skipped/);
+});
+
 test('implicit contentinfo and banner roles only apply outside sectioning landmarks', live, async t => {
   const path = await spec(t, `
     import { expect, test } from '@playwright/test';
@@ -180,6 +272,56 @@ test('implicit contentinfo and banner roles only apply outside sectioning landma
       await expect(page.getByRole('banner')).toHaveText('Site header');
       await expect(page.getByRole('contentinfo', { name: 'Totals' })).toHaveText('Groceries');
       await expect(page.getByRole('contentinfo', { name: 'Article footer' })).toHaveCount(0);
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('content that the browser skips is hidden, as in a closed details element', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    test('closed and open details', async ({ page }) => {
+      await page.setContent('<details><summary>More</summary><p>Text</p><a href="#a">Link</a></details>'
+        + '<div style="content-visibility:hidden"><button>Skipped</button></div>'
+        + '<select><option>One</option><option>Two</option></select>');
+      const text = page.locator('p');
+      await expect(page.locator('summary')).toBeVisible();
+      await expect(text).toBeHidden();
+      await assert.rejects(expect(text).toBeVisible({ timeout: 200 }));
+      await text.waitFor({ state: 'hidden', timeout: 1000 });
+      await expect(page.getByRole('link')).toHaveCount(0);
+      await expect(page.getByRole('link', { includeHidden: true })).toHaveCount(1);
+      await expect(page.locator('button')).toBeHidden();
+      await expect(page.getByRole('option')).toHaveCount(2);
+
+      await page.locator('summary').click();
+      await expect(text).toBeVisible();
+      await expect(page.getByRole('link', { name: 'Link' })).toBeVisible();
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('frames inside skipped containers such as closed details are hidden', live, async t => {
+  const path = await spec(t, `
+    import { expect, test } from '@playwright/test';
+    test('iframe inside closed details and content-visibility hidden', async ({ page }) => {
+      await page.setContent(
+        '<details><summary>More</summary><iframe id="details-frame" srcdoc="<button>FrameBtn</button>"></iframe></details>'
+        + '<div style="content-visibility:hidden"><iframe id="cv-frame" srcdoc="<a href=\\'#x\\'>CVLink</a>"></iframe></div>',
+      );
+      const detailsBtn = page.frameLocator('#details-frame').locator('button');
+      const cvLink = page.frameLocator('#cv-frame').locator('a');
+      await expect(detailsBtn).toBeHidden();
+      await expect(page.frameLocator('#details-frame').getByRole('button')).toHaveCount(0);
+      await expect(page.frameLocator('#details-frame').getByRole('button', { includeHidden: true })).toHaveCount(1);
+      await expect(cvLink).toBeHidden();
+      await expect(page.frameLocator('#cv-frame').getByRole('link')).toHaveCount(0);
+
+      await page.locator('summary').click();
+      await expect(detailsBtn).toBeVisible();
+      await expect(page.frameLocator('#details-frame').getByRole('button', { name: 'FrameBtn' })).toBeVisible();
     });
   `);
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
