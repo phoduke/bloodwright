@@ -151,7 +151,7 @@ export class DirectPage extends EventEmitter {
   #sessionIdValue;
   #childSessions = new Map();
   #colorScheme;
-  #frame = { url: () => this.url() };
+  #frame = this.createMainFrame();
   #frameId;
   #url = 'about:blank';
   #visitedOrigins = new Set();
@@ -172,10 +172,13 @@ export class DirectPage extends EventEmitter {
     };
   }
 
+  /** Emulation that a frame in another process needs before it runs. */
+  frameCommands() { return []; }
+
   async #autoAttach(sessionId) {
     try {
       await this.client.send('Target.setAutoAttach', {
-        autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe' }],
+        autoAttach: true, waitForDebuggerOnStart: this.frameCommands().length > 0, flatten: true, filter: [{ type: 'iframe' }],
       }, sessionId);
     } catch (error) {
       if (error.code !== -32601) throw error;
@@ -189,6 +192,9 @@ export class DirectPage extends EventEmitter {
     }
   }
 
+  /** Called for a frame in another process. Subclasses can prepare its session. */
+  async frameAttached() {}
+
   #bindEvents(sessionId) {
     const onEvent = message => {
       const parentSessionId = message.sessionId;
@@ -197,16 +203,24 @@ export class DirectPage extends EventEmitter {
       if (method === 'Target.attachedToTarget' && params.targetInfo.type === 'iframe') {
         const { sessionId: childId, targetInfo: { targetId, url } } = params;
         this.#sawSubframe = true;
+        const commands = this.frameCommands();
         const ready = Promise.allSettled([
           this.#autoAttach(childId),
+          this.frameAttached(childId, targetId),
           ...(this.#colorScheme === undefined ? [] : [this.#setColorScheme(childId, this.#colorScheme)]),
+          ...commands.map(([method, params]) => this.client.send(method, params, childId)),
+          // The frame waits, so that its first script already sees the emulation.
+          ...(params.waitingForDebugger ? [this.client.send('Runtime.runIfWaitingForDebugger', {}, childId)] : []),
         ]);
         this.#childSessions.set(childId, {
           sessionId: childId, targetId, frameId: targetId, url, parentSessionId, ready,
         });
       }
       if (method === 'Target.detachedFromTarget') this.#detachChild(params.sessionId);
-      if (parentSessionId !== sessionId) return;
+      if (parentSessionId !== sessionId) {
+        this.emit('frameprotocol', method, params);
+        return;
+      }
       if (method === 'Page.javascriptDialogOpening' && params.hasBrowserHandler !== false && !this.listenerCount('dialog')) {
         void this.client.send('Page.handleJavaScriptDialog', { accept: false }, sessionId).catch(() => {});
       }
@@ -251,7 +265,7 @@ export class DirectPage extends EventEmitter {
       ['Page.setLifecycleEventsEnabled', { enabled: true }, sessionId],
       ['Page.getFrameTree', {}, sessionId],
       ['Target.setAutoAttach', {
-        autoAttach: true, waitForDebuggerOnStart: false, flatten: true, filter: [{ type: 'iframe' }],
+        autoAttach: true, waitForDebuggerOnStart: this.frameCommands().length > 0, flatten: true, filter: [{ type: 'iframe' }],
       }, sessionId],
       ...commands.map(([method, params]) => [method, params, sessionId]),
     ];
@@ -321,6 +335,7 @@ export class DirectPage extends EventEmitter {
     return this.client.send(method, params, sessionId, onDispatch);
   }
 
+  createMainFrame() { return { url: () => this.url() }; }
   mainFrame() { return this.#frame; }
   isClosed() { return this.#lifetime.signal.aborted; }
   get closedSignal() { return this.#lifetime.signal; }
