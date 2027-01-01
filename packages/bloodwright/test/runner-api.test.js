@@ -1172,6 +1172,34 @@ test('runner clock controls real browser time, timers, and animation frames acro
   assert.match(stdout, /8 passed, 0 failed, 0 skipped/);
 });
 
+test('toBeInViewport follows scrolling, ratios and frames', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    test('viewport', async ({ page }) => {
+      await page.setViewportSize({ width: 400, height: 300 });
+      await page.setContent('<style>body{margin:0}</style><div id="tall" style="height:600px"></div>'
+        + '<p id="below" style="margin:0">Below</p><iframe style="display:block" srcdoc="<p>Framed</p>"></iframe>');
+      const tall = page.locator('#tall');
+      const below = page.locator('#below');
+      const framed = page.frameLocator('iframe').locator('p');
+      await expect(tall).toBeInViewport();
+      await expect(tall).toBeInViewport({ ratio: 0.5 });
+      await expect(tall).not.toBeInViewport({ ratio: 0.6 });
+      await assert.rejects(expect(tall).toBeInViewport({ ratio: 0.6, timeout: 200 }));
+      await expect(below).not.toBeInViewport();
+      await expect(framed).not.toBeInViewport();
+      await assert.rejects(expect(below).toBeInViewport({ timeout: 200 }));
+      await expect(page.locator('#missing')).not.toBeInViewport();
+      await assert.rejects(expect(page.locator('#missing')).toBeInViewport({ timeout: 200 }));
+      await page.evaluate(() => { setTimeout(() => scrollTo(0, 9999), 100); });
+      await expect(below).toBeInViewport({ ratio: 1 });
+      await expect(framed).toBeInViewport();
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
 test('runner viewportSize reports the configured viewport and follows resizes', live, async (t) => {
   const path = await spec(t, `
     import assert from 'node:assert/strict';

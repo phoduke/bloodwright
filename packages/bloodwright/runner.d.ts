@@ -331,6 +331,7 @@ interface LocatorAssertions extends Assertions {
   toBeEnabled(options?: Timed): Promise<void>;
   toBeEditable(options?: Timed & { editable?: boolean }): Promise<void>;
   toBeFocused(options?: Timed): Promise<void>;
+  toBeInViewport(options?: Timed & { ratio?: number }): Promise<void>;
   toHaveCSS(name: string, value: Text, options?: Timed): Promise<void>;
 }
 interface PageAssertions extends Assertions {
