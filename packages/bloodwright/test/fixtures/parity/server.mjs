@@ -7,6 +7,7 @@ const html = body => response => response.writeHead(200, { 'content-type': 'text
 const routes = {
   '/a': html('<title>A</title><h1>A</h1><a href="/b">go</a>'),
   '/b': html('<title>B</title><h1>B</h1>'),
+  '/favicon.ico': response => response.writeHead(204).end(),
   '/echo': (response, request) => response.writeHead(200, { 'content-type': 'application/json' })
     .end(JSON.stringify(request.headers)),
   '/slow': (response, request) => setTimeout(() => html('slow')(response), Number(/ms=(\d+)/.exec(request.url)?.[1] ?? 3_000)).unref(),

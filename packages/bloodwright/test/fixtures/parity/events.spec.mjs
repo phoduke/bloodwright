@@ -57,7 +57,7 @@ test('console messages have text, arguments and a location', async ({ page, cont
 
 test('a browser log entry is a console message', async ({ page, url }) => {
   await page.goto(url + '/a');
-  const waiting = page.waitForEvent('console');
+  const waiting = page.waitForEvent('console', message => message.location().url.endsWith('x.png'));
   await page.evaluate(() => { const image = new Image(); image.src = 'http://localhost:1/x.png'; });
   const message = await waiting;
   expect(message.type()).toBe('error');
