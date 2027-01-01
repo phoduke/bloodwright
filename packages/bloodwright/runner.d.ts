@@ -90,7 +90,10 @@ export interface Clock {
 }
 
 type SelectorAction<Method extends (...args: any[]) => unknown> =
-  (selector: string, ...args: Parameters<Method>) => ReturnType<Method>;
+  (selector: string, ...args: WithStrict<Parameters<Method>>) => ReturnType<Method>;
+type WithStrict<Args extends any[]> = {
+  [Index in keyof Args]: Args[Index] extends Timed | undefined ? Args[Index] & { strict?: boolean } : Args[Index];
+};
 type InitScript<Arg> = string | { path?: string; content?: string } | ((arg: Arg) => unknown);
 
 export interface Download {
@@ -200,7 +203,7 @@ export class Page implements Finders {
   innerText: SelectorAction<Locator['innerText']>;
   inputValue: SelectorAction<Locator['inputValue']>;
   getAttribute: SelectorAction<Locator['getAttribute']>;
-  isVisible: SelectorAction<Locator['isVisible']>;
+  isVisible(selector: string, options?: Timed & { strict?: boolean }): Promise<boolean>;
   setContent(html: string, options?: Timed): Promise<void>;
   goto(url: string, options?: Timed): Promise<Response | null>;
   reload(options?: Timed): Promise<Response | null>;
@@ -442,6 +445,8 @@ export interface RunnerUseOptions {
   headless?: boolean;
   extraHTTPHeaders?: Record<string, string>;
   ignoreHTTPSErrors?: boolean;
+  /** Makes selector-based page methods throw when more than one element matches. */
+  strictSelectors?: boolean;
 }
 export interface Browser {
   newContext(options?: Omit<RunnerUseOptions, 'headless'>): Promise<BrowserContext>;
