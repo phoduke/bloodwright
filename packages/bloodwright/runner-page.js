@@ -455,7 +455,13 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
         const node = nodes.at(index);
         nodes = node ? [node] : [];
       } else if (kind === 'filter') {
-        nodes = nodes.filter(el => match(assertionText(el), query));
+        nodes = nodes.filter(el => (!selector.leaf || !el.matches('script,style,noscript,head,head *'))
+          && match(assertionText(el), query));
+        if (selector.leaf) {
+          const ancestors = new Set();
+          for (const el of nodes) for (let parent = shadowParent(el); parent; parent = shadowParent(parent)) ancestors.add(parent);
+          nodes = nodes.filter(el => !ancestors.has(el));
+        }
       } else if (kind === 'css') {
         nodes = [...new Set(nodes.flatMap(el => queryOpenRoots(el, query)))];
       } else if (kind === 'frame') {
@@ -974,12 +980,9 @@ function textQuery(value, exact = false) {
   return value instanceof RegExp ? { pattern: value.source, flags: value.flags } : { text: normalize(value), exact };
 }
 
-const escapePattern = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-// Exact, whitespace-normalized match that ignores case, like Playwright's `:text("...")`.
-const exactTextQuery = value => ({ pattern: '^' + escapePattern(normalize(value)) + '$', flags: 'i' });
 const unsupportedPseudoClasses = new Set(['visible', 'right-of', 'left-of', 'above', 'below', 'near', 'nth-match', 'text-matches']);
 
-// Split on a top-level separator, leaving quotes, brackets and parentheses intact.
+// Split on a top-level separator, leaving quotes, escapes, brackets and parentheses intact.
 function splitSelectorList(selector, separator) {
   const parts = [];
   let start = 0, depth = 0, quote = '';
@@ -988,7 +991,8 @@ function splitSelectorList(selector, separator) {
     if (quote) {
       if (ch === '\\') i++;
       else if (ch === quote) quote = '';
-    } else if (ch === '"' || ch === "'") quote = ch;
+    } else if (ch === '\\') i++;
+    else if (ch === '"' || ch === "'") quote = ch;
     else if (ch === '[' || ch === '(') depth++;
     else if ((ch === ']' || ch === ')') && depth > 0) depth--;
     else if (ch === separator && depth === 0) {
@@ -1004,7 +1008,14 @@ function splitSelectorList(selector, separator) {
 function parseEngineValue(raw) {
   const value = raw.trim();
   if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.at(-1) === value[0]) {
-    return { value: value.slice(1, -1).replace(/\\(["'\\])/g, '$1'), quoted: true };
+    let closedAt = -1;
+    for (let i = 1; i < value.length; i++) {
+      if (value[i] === '\\') i++;
+      else if (value[i] === value[0]) { closedAt = i; break; }
+    }
+    if (closedAt === value.length - 1) {
+      return { value: value.slice(1, -1).replace(/\\(["'\\])/g, '$1'), quoted: true };
+    }
   }
   const regex = /^\/(.+)\/([a-z]*)$/s.exec(value);
   if (regex) {
@@ -1020,27 +1031,62 @@ function parseSelectorPart(part) {
   if (css.startsWith('text=')) {
     const { value, quoted, regex } = parseEngineValue(css.slice(5));
     if (regex) return [{ kind: 'text', query: textQuery(regex) }];
-    return [{ kind: 'text', query: quoted ? exactTextQuery(value) : textQuery(value) }];
+    return [{ kind: 'text', query: textQuery(value, quoted) }];
   }
   const engine = /^([a-z][a-z-]*)=/.exec(css);
   if (engine) {
     if (engine[1] === 'css') css = css.slice(4);
     else throw new Error('Unsupported selector engine "' + engine[1] + '="');
   }
-  const filters = [];
+  const steps = [];
+  let filters = [];
   let base = '', index = 0, depth = 0, quote = '';
+  const flush = () => {
+    const trimmed = base.trim();
+    if (!trimmed && !filters.length) return;
+    steps.push(trimmed ? { kind: 'css', query: trimmed } : { kind: 'css', query: '*' });
+    for (const filter of filters) steps.push(filter);
+    base = '';
+    filters = [];
+  };
   while (index < css.length) {
     const ch = css[index];
     if (quote) {
-      if (ch === '\\') index++;
-      else if (ch === quote) quote = '';
+      base += ch;
+      if (ch === '\\') {
+        if (index + 1 < css.length) base += css[++index];
+      } else if (ch === quote) quote = '';
+      index++;
+      continue;
+    }
+    if (ch === '\\') {
+      base += ch;
+      if (index + 1 < css.length) base += css[++index];
       index++;
       continue;
     }
     if (ch === '"' || ch === "'") { quote = ch; base += ch; index++; continue; }
     if (ch === '[') { depth++; base += ch; index++; continue; }
     if (ch === ']') { if (depth > 0) depth--; base += ch; index++; continue; }
+    if (depth === 0 && filters.length > 0 && /\s|>|\+|~/.test(ch)) {
+      let next = index;
+      while (next < css.length && /\s/.test(css[next])) next++;
+      if (next >= css.length) break;
+      const combinator = css[next];
+      if (combinator === '+' || combinator === '~') {
+        throw new Error('Unsupported selector: sibling combinator "' + combinator + '" after text pseudo-class');
+      }
+      flush();
+      if (combinator === '>') {
+        next++;
+        while (next < css.length && /\s/.test(css[next])) next++;
+        base = ':scope > ';
+      }
+      index = next;
+      continue;
+    }
     if (ch === ':' && depth === 0) {
+      if (css[index + 1] === ':') { base += '::'; index += 2; continue; }
       const name = /^:([a-z][a-z-]*)/i.exec(css.slice(index))?.[1]?.toLowerCase();
       const open = name && css[index + 1 + name.length] === '(' ? index + 1 + name.length : -1;
       if (name && open !== -1) {
@@ -1058,11 +1104,9 @@ function parseSelectorPart(part) {
         if (end >= css.length) throw new Error('Invalid selector: unterminated :' + name + '()');
         const arg = css.slice(open + 1, end);
         if (name === 'has-text' || name === 'text' || name === 'text-is') {
-          const { value, quoted, regex } = parseEngineValue(arg);
-          if (regex) filters.push(textQuery(regex));
-          else if (name === 'has-text') filters.push(textQuery(value));
-          else if (name === 'text') filters.push(quoted ? exactTextQuery(value) : textQuery(value));
-          else filters.push(textQuery(value, true));
+          const { value, regex } = parseEngineValue(arg);
+          const query = regex ? textQuery(regex) : textQuery(value, name === 'text-is');
+          filters.push(name === 'has-text' ? { kind: 'filter', query } : { kind: 'filter', query, leaf: true });
           index = end + 1;
           continue;
         }
@@ -1076,20 +1120,24 @@ function parseSelectorPart(part) {
     base += ch;
     index++;
   }
-  const trimmed = base.trim();
-  if (!trimmed && !filters.length) throw new Error('Invalid selector: empty selector');
-  const steps = trimmed ? [{ kind: 'css', query: trimmed }] : [{ kind: 'css', query: '*' }];
-  for (const query of filters) steps.push({ kind: 'filter', query });
+  flush();
+  if (!steps.length) throw new Error('Invalid selector: empty selector');
   return steps;
 }
 
 // A Playwright selector string: a comma list of items, each with an optional engine prefix.
 function compileSelector(page, base, selector, options) {
   if (typeof selector !== 'string') throw new TypeError('Selector must be a string');
+  const parts = selector.trimStart().startsWith('text=') ? [selector] : splitSelectorList(selector, ',');
+  const compiled = parts.map(parseSelectorPart);
   let result;
-  for (const part of splitSelectorList(selector, ',')) {
-    const candidate = new Locator(page, [...base, ...parseSelectorPart(part)]);
-    result = result ? result.or(candidate) : candidate;
+  if (compiled.every(steps => steps.length === 1 && steps[0].kind === 'css')) {
+    result = new Locator(page, [...base, { kind: 'css', query: compiled.map(steps => steps[0].query).join(', ') }]);
+  } else {
+    for (const steps of compiled) {
+      const candidate = new Locator(page, [...base, ...steps]);
+      result = result ? result.or(candidate) : candidate;
+    }
   }
   return options === undefined ? result : result.filter(options);
 }
