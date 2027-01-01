@@ -288,6 +288,14 @@ async function within(promise, ms, signal) {
   }
 }
 
+const contextLost = /Could not find object with given id|Cannot find context with|context was destroyed|navigated or closed|No node found for given backend id|Document is not active/i;
+
+/** Resolves with undefined when a navigation replaces the document that the probe was reading. */
+async function unlessNavigated(probe) {
+  try { return await probe(); }
+  catch (error) { if (!contextLost.test(error.message)) throw error; }
+}
+
 // `strict` fails a probe that has not passed by the deadline, for probes that run user code.
 async function poll(probe, timeout, message, signal, strict = false, intervals) {
   const ms = operationTimeout(timeout);
@@ -1666,7 +1674,7 @@ export class Page extends DirectPage {
     });
     this.on('frameprotocol', (method, params) => this.#trackFrames(method, params));
     Object.assign(this.keyboard, {
-      insertText: text => this.send('Input.insertText', { text }),
+      insertText: text => this.#insertText(text),
       type: async (text, { delay: pause = 0, signal = this.signal } = {}) => {
         for (const char of text) {
           signal?.throwIfAborted();
@@ -1721,6 +1729,17 @@ export class Page extends DirectPage {
   createMainFrame() { return new Frame(this); }
   frames() { return [this.mainFrame(), ...this.#childFrames.values()]; }
   evaluateHandle(expression, arg) { return this.mainFrame().evaluateHandle(expression, arg); }
+
+  // Chrome never answers when a navigation to another process replaces the document that was getting the text.
+  async #insertText(text) {
+    const { promise: navigated, resolve } = Promise.withResolvers();
+    const onProtocol = (method, params) => {
+      if (method === 'Page.frameNavigated' && !params.frame.parentId) resolve();
+    };
+    this.on('protocol', onProtocol);
+    try { await Promise.race([this.send('Input.insertText', { text }), navigated]); }
+    finally { this.off('protocol', onProtocol); }
+  }
 
   get clock() { return this.#clock; }
   get signal() { return this.getScope()?.signal; }
@@ -2058,7 +2077,18 @@ export class Page extends DirectPage {
     return this.#frameContexts.get(key);
   }
 
-  async inspect(args, { returnByValue = true, userGesture = true } = {}) {
+  // One-shot reads have no retry loop of their own, and a redirect can replace several documents in a row.
+  async inspect(args, options) {
+    for (let attempt = 1; ; attempt++) {
+      try { return await this.#inspect(args, options); }
+      catch (error) {
+        if (attempt === 10 || this.isClosed() || !contextLost.test(error.message)) throw error;
+        await delay(attempt, undefined, { signal: this.signal });
+      }
+    }
+  }
+
+  async #inspect(args, { returnByValue = true, userGesture = true } = {}) {
     const payload = this.#motionPromise ? { ...args, motionEv: this.#motionEv } : args;
     if (hasFrameSelector(args.selectors)) {
       return inspectAcrossFrames(this, payload, { returnByValue, userGesture }, { inspectSource, decode, thrown });
@@ -2259,7 +2289,7 @@ export class Page extends DirectPage {
         const value = await this.evaluate(fn, arg);
         return value ? { value } : undefined;
       } catch (error) {
-        if (!/context was destroyed|Cannot find context|navigated or closed/i.test(error.message)) throw error;
+        if (!contextLost.test(error.message)) throw error;
       }
     }, timeout, 'Timed out waiting for function', this.signal, true)).value);
   }
@@ -2296,11 +2326,7 @@ export class Page extends DirectPage {
       if (!['load', 'domcontentloaded', 'networkidle'].includes(state)) throw new TypeError('Unknown load state: ' + state);
       if (state === 'networkidle') await this.#ensureNetwork();
       await poll(async () => {
-        let ready;
-        try { ready = await this.evaluate('document.readyState'); }
-        catch (error) {
-          if (!/context was destroyed|Cannot find context|navigated or closed/i.test(error.message)) throw error;
-        }
+        const ready = await unlessNavigated(() => this.evaluate('document.readyState'));
         if (state === 'load') return ready === 'complete' || undefined;
         if (state === 'domcontentloaded') return (this.#domContentLoaded || ready === 'complete') || undefined;
         if (ready !== 'complete') return;
@@ -2472,7 +2498,7 @@ export class Locator {
 
   #retry(probe, timeout, step) {
     return poll(async remaining => {
-      const state = this.#unique(await probe(remaining));
+      const state = this.#unique(await unlessNavigated(() => probe(remaining)) ?? { reason: 'page navigated' });
       step.reason = state.reason ?? (state.count === 0 ? 'element not found' : undefined);
       return step.reason === undefined ? state : undefined;
     }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + (step.reason ?? 'the page did not respond'), this.page.signal);
@@ -2629,7 +2655,7 @@ export class Locator {
       if (typeof value !== 'string') throw new TypeError('Locator.fill expects a string');
       const state = await this.#find('fill', value, options, step);
       if (state.assigned) return;
-      if (value) await this.page.send('Input.insertText', { text: value });
+      if (value) await this.page.keyboard.insertText(value);
       else await this.page.press('Backspace');
     });
   }
@@ -2933,7 +2959,7 @@ export function expect(actual, negated = false, signal) {
   function retry(name, expected, timeout, probe) {
     const scope = page.getScope();
     return page.trackStep('expect(' + (locator ? 'locator' : 'page') + ').' + name + '()', () => poll(async () => {
-      const pass = await probe();
+      const pass = await unlessNavigated(probe);
       return pass !== undefined && Boolean(pass) !== negated || undefined;
     }, timeout ?? assertionTimeout(), message(name, expected), scope?.signal).catch(error => {
       if (!scope?.finished) throw error;
