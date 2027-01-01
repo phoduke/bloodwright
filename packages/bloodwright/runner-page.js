@@ -1268,6 +1268,11 @@ async function evaluationResult(value) {
   const seen = new WeakMap();
   function visit(item) {
     if (!item || typeof item !== 'object') return item;
+    // These cannot be copied. The result names them, as in Playwright.
+    const { window, Document, Node } = globalThis;
+    if (item === window) return 'ref: <Window>';
+    if (typeof Document === 'function' && item instanceof Document) return 'ref: <Document>';
+    if (typeof Node === 'function' && item instanceof Node) return 'ref: <Node>';
     const type = Object.prototype.toString.call(item);
     if (type === '[object DOMRect]' || type === '[object DOMRectReadOnly]') {
       return DOMRectReadOnly.prototype.toJSON.call(item);
@@ -2402,25 +2407,31 @@ export class Page extends DirectPage {
   getByPlaceholder(text, options) { return new Locator(this).getByPlaceholder(text, options); }
   getByTestId(id) { return new Locator(this).getByTestId(id); }
 
-  click(selector, options) { return this.locator(selector).click(options); }
-  dblclick(selector, options) { return this.locator(selector).dblclick(options); }
-  dispatchEvent(selector, type, eventInit, options) { return this.locator(selector).dispatchEvent(type, eventInit, options); }
-  hover(selector, options) { return this.locator(selector).hover(options); }
-  focus(selector, options) { return this.locator(selector).focus(options); }
-  fill(selector, value, options) { return this.locator(selector).fill(value, options); }
-  type(selector, text, options) { return this.locator(selector).type(text, options); }
-  press(selector, key, options) {
-    return typeof key === 'string' ? this.locator(selector).press(key, options) : super.press(selector, key, options);
+  // Page methods use the first match unless `strict` or the context's `strictSelectors` is set. Locators are always strict.
+  #target(selector, { strict = this.options.strictSelectors } = {}) {
+    const locator = this.locator(selector);
+    return strict ? locator : locator.first();
   }
-  setInputFiles(selector, files, options) { return this.locator(selector).setInputFiles(files, options); }
-  check(selector, options) { return this.locator(selector).check(options); }
-  uncheck(selector, options) { return this.locator(selector).uncheck(options); }
-  selectOption(selector, values, options) { return this.locator(selector).selectOption(values, options); }
-  textContent(selector, options) { return this.locator(selector).textContent(options); }
-  innerText(selector, options) { return this.locator(selector).innerText(options); }
-  inputValue(selector, options) { return this.locator(selector).inputValue(options); }
-  getAttribute(selector, name, options) { return this.locator(selector).getAttribute(name, options); }
-  isVisible(selector) { return this.locator(selector).isVisible(); }
+
+  click(selector, options) { return this.#target(selector, options).click(options); }
+  dblclick(selector, options) { return this.#target(selector, options).dblclick(options); }
+  dispatchEvent(selector, type, eventInit, options) { return this.#target(selector, options).dispatchEvent(type, eventInit, options); }
+  hover(selector, options) { return this.#target(selector, options).hover(options); }
+  focus(selector, options) { return this.#target(selector, options).focus(options); }
+  fill(selector, value, options) { return this.#target(selector, options).fill(value, options); }
+  type(selector, text, options) { return this.#target(selector, options).type(text, options); }
+  press(selector, key, options) {
+    return typeof key === 'string' ? this.#target(selector, options).press(key, options) : super.press(selector, key, options);
+  }
+  setInputFiles(selector, files, options) { return this.#target(selector, options).setInputFiles(files, options); }
+  check(selector, options) { return this.#target(selector, options).check(options); }
+  uncheck(selector, options) { return this.#target(selector, options).uncheck(options); }
+  selectOption(selector, values, options) { return this.#target(selector, options).selectOption(values, options); }
+  textContent(selector, options) { return this.#target(selector, options).textContent(options); }
+  innerText(selector, options) { return this.#target(selector, options).innerText(options); }
+  inputValue(selector, options) { return this.#target(selector, options).inputValue(options); }
+  getAttribute(selector, name, options) { return this.#target(selector, options).getAttribute(name, options); }
+  isVisible(selector, options) { return this.#target(selector, options).isVisible(options); }
 }
 
 export class Locator {
@@ -2457,7 +2468,7 @@ export class Locator {
   }
 
   #unique(state) {
-    if (state.count > 1) throw new Error('Strict locator matched ' + state.count + ' elements');
+    if (state.count > 1) throw new Error('strict mode violation: locator resolved to ' + state.count + ' elements');
     return state;
   }
 
@@ -2940,7 +2951,7 @@ export function expect(actual, negated = false, signal) {
   const state = (name, probe) => ({ timeout } = {}) => retry(name, undefined, timeout, probe);
   async function read(probe, attribute, operation = 'read') {
     const result = await actual.inspect(operation, attribute);
-    if (result.count > 1) throw new Error('Strict locator matched ' + result.count + ' elements');
+    if (result.count > 1) throw new Error('strict mode violation: locator resolved to ' + result.count + ' elements');
     return result.count ? probe(result) : undefined;
   }
   return {
@@ -2954,7 +2965,7 @@ export function expect(actual, negated = false, signal) {
     ...(locator ? {
       toBeAttached: ({ attached = true, timeout } = {}) => retry('toBeAttached', attached, timeout, async () => {
         const { count } = await actual.inspect('state');
-        if (count > 1) throw new Error('Strict locator matched ' + count + ' elements');
+        if (count > 1) throw new Error('strict mode violation: locator resolved to ' + count + ' elements');
         return (count === 1) === attached;
       }),
       toBeVisible: state('toBeVisible', () => actual.isVisible()),
@@ -2965,7 +2976,7 @@ export function expect(actual, negated = false, signal) {
         if (Array.isArray(expected)) {
           return classes.length === expected.length && expected.every((value, i) => matchesExact(classes[i], value));
         }
-        if (classes.length > 1) throw new Error('Strict locator matched ' + classes.length + ' elements');
+        if (classes.length > 1) throw new Error('strict mode violation: locator resolved to ' + classes.length + ' elements');
         return classes.length ? matchesExact(classes[0], expected) : undefined;
       }),
       toMatchAriaSnapshot: (expected, { timeout } = {}) => {
@@ -2990,7 +3001,7 @@ export function expect(actual, negated = false, signal) {
       toBeEnabled: state('toBeEnabled', () => read(result => result.enabled)),
       toBeEditable: ({ editable = true, timeout } = {}) => retry('toBeEditable', editable, timeout, async () => {
         const result = await actual.inspect('read', undefined, { readKey: 'editable' });
-        if (result.count > 1) throw new Error('Strict locator matched ' + result.count + ' elements');
+        if (result.count > 1) throw new Error('strict mode violation: locator resolved to ' + result.count + ' elements');
         return result.count ? result.editable === editable : undefined;
       }),
       toBeFocused: state('toBeFocused', () => read(result => result.focused)),

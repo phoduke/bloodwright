@@ -166,7 +166,7 @@ test('locator selector options constrain matches before finding descendants', li
       await expect(page.locator('.line', { hasText: 'rent =' }).locator('span')).toHaveText('80');
       await expect(page.locator('main').locator('.line', { hasText: 'Costs' }).locator('span', { hasText: /^3$/ })).toHaveText('3');
       assert.equal(await page.locator('.line', { hasText: 'missing' }).count(), 0);
-      await assert.rejects(lines.textContent(), /Strict locator matched 2 elements/);
+      await assert.rejects(lines.textContent(), /strict mode violation: locator resolved to 2 elements/);
     });
   `);
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
@@ -717,6 +717,23 @@ test('locator and page selectOption select by value, label and index', live, asy
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
 });
 
+test('evaluate names windows, documents and nodes in its result', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    test('references', async ({ page }) => {
+      await page.setContent('<p>Text</p>');
+      assert.equal(await page.evaluate(() => Object.assign(window, { marked: true })), 'ref: <Window>');
+      assert.equal(await page.evaluate(() => marked), true);
+      assert.deepEqual(await page.evaluate(() => ({ page: document, list: [document.body, 1] })),
+        { page: 'ref: <Document>', list: ['ref: <Node>', 1] });
+      assert.equal(await page.evaluate(() => new DOMParser().parseFromString('<p>', 'text/html')), 'ref: <Document>');
+      assert.equal(await page.locator('p').evaluate(element => element), 'ref: <Node>');
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
 test('page waits for events, downloads and timeout', live, async t => {
   const path = await spec(t, `
     import assert from 'node:assert/strict';
@@ -936,7 +953,7 @@ test('runner locators support attachment, indexed lists, sequential keys, and fi
       await expect(missing).toBeAttached({ attached: false });
       await expect(items.first()).toBeAttached();
       await expect(items.first()).not.toBeAttached({ attached: false });
-      await assert.rejects(expect(items).toBeAttached(), /Strict locator matched 2 elements/);
+      await assert.rejects(expect(items).toBeAttached(), /strict mode violation: locator resolved to 2 elements/);
       await assert.rejects(expect(missing).toBeAttached({ timeout: 25 }), /toBeAttached/);
       const listed = await items.all();
       expect(await Promise.all(listed.map(item => item.textContent()))).toEqual(['first', 'second']);
@@ -999,7 +1016,7 @@ test('runner locators support attachment, indexed lists, sequential keys, and fi
       await assert.rejects(input.setInputFiles('no-such-file.txt'), /ENOENT/);
       await assert.rejects(page.locator('#text').setInputFiles([]), /file input/);
       await assert.rejects(page.locator('#one').setInputFiles([payload, empty]), /single file/);
-      await assert.rejects(page.locator('input[type=file]').setInputFiles([]), /Strict locator matched 2 elements/);
+      await assert.rejects(page.locator('input[type=file]').setInputFiles([]), /strict mode violation: locator resolved to 2 elements/);
       await assert.rejects(page.locator('#missing').setInputFiles([], { timeout: 25 }), /element not found/);
     });
   `);
