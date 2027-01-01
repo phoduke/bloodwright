@@ -207,7 +207,13 @@ fastTest.describe('lightweight runner types', () => {
     await clock.setFixedTime(0);
     await clock.setSystemTime();
     await clock.resume();
-    const ready: number = await page.waitForFunction((n: number) => n, 1, { timeout: 1 });
+    const ready: number = await (await page.waitForFunction((n: number) => n, 1, { timeout: 1 })).jsonValue();
+    const object = await page.evaluateHandle(() => ({ count: 1 }));
+    const total: number = await page.evaluate(({ object, extra }) => object.count + extra, { object, extra: ready });
+    const count: number = await object.evaluate((value, extra) => value.count + extra, total);
+    const option = await page.locator('option').elementHandle();
+    const matching: boolean = await option.evaluate((element, count) => element.index === count, count);
+    void matching;
     await page.mouse.click(1, 2, { button: 'right' });
     await page.keyboard.type('a', { delay: 1 });
     await page.keyboard.insertText('b');
@@ -215,6 +221,11 @@ fastTest.describe('lightweight runner types', () => {
     const markup: string = await target.innerHTML({ timeout: 1_000 });
     fastExpect(markup).toBe('');
     const iframe: FrameLocator = page.frameLocator('iframe').nth(1).frameLocator('iframe');
+    const child = page.mainFrame().childFrames()[0];
+    await child.click('button', { strict: true, button: 'right' });
+    await child.dispatchEvent('button', 'click', {}, { timeout: 1 });
+    const chosen: string[] = await child.selectOption('select', 'a');
+    await child.getByLabel('Name').fill(chosen[0]);
     await iframe.owner().contentFrame().getByLabel('Name', { exact: true }).fill('Bloodwright');
     await page.locator('main').frameLocator('iframe').first().getByRole('button', { name: 'Save' }).click();
     const alternatives = target.or(page.locator('textarea'));

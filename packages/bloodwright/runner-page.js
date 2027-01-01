@@ -1,19 +1,26 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
-import { copyFile, readFile, rm, stat } from 'node:fs/promises';
+import { createReadStream, mkdtempSync } from 'node:fs';
+import { copyFile, mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { STATUS_CODES } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { inspect as formatValue } from 'node:util';
 import { DirectPage, modifierMask } from './direct-session.js';
 import { operationTimeout } from './launcher.js';
 import { matchesAriaSnapshot, parseAriaSnapshot } from './runner-aria.js';
-import { closedMessage, TimeoutError, waitForEvent } from './runner-events.js';
+import { closedMessage, manageListeners, TimeoutError, waitForEvent } from './runner-events.js';
 import { globUrlMatcher, PageRoutes } from './runner-route.js';
 import { userAgentMetadata } from './runner-emulation.js';
 import { Clock } from './runner-clock.js';
+import { enginesSource, parseSelector, visitAllSelectorParts } from './playwright-selectors.js';
+import { PageMessages } from './runner-messages.js';
+import { PageNetwork } from './runner-network.js';
+import { Worker } from './runner-worker.js';
+import { watchTargets } from './runner-targets.js';
 import { hasFrameSelector, inspectAcrossFrames } from './runner-frames.js';
+import { createHandle, elementHandles, Frame, thrown } from './runner-handles.js';
+import { argumentSource, decodeResult, encodeArgument, functionSource, remoteValue, resultSource } from './runner-serialize.js';
 
 function buildMotionTrackerSource(ev) {
   const q = JSON.stringify(ev + '_q');
@@ -273,7 +280,7 @@ function matchesExact(actual, expected) {
   return expected instanceof RegExp ? new RegExp(expected).test(actual) : actual === expected;
 }
 
-async function within(promise, ms, signal) {
+export async function within(promise, ms, signal) {
   const { promise: ended, resolve, reject } = Promise.withResolvers();
   const timer = setTimeout(resolve, ms);
   const abort = () => reject(signal.reason);
@@ -306,7 +313,7 @@ async function unlessNavigated(probe) {
 }
 
 // `strict` fails a probe that has not passed by the deadline, for probes that run user code.
-async function poll(probe, timeout, message, signal, strict = false) {
+export async function poll(probe, timeout, message, signal, strict = false) {
   const ms = operationTimeout(timeout);
   const deadline = ms ? performance.now() + ms : Infinity;
   for (let interval = 8;; interval = Math.min(100, interval * 2)) {
@@ -324,7 +331,7 @@ async function poll(probe, timeout, message, signal, strict = false) {
   throw new TimeoutError(typeof message === 'function' ? message() : message);
 }
 
-async function inspect({ selectors, operation, value, remaining, previous, motionEv, readKey, position, frame }) {
+async function inspect({ selectors, operation, value, remaining, previous, motionEv, readKey, position, frame, engineCount }) {
   const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
   const match = (text, query) => {
     text = normalize(text);
@@ -488,8 +495,31 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     for (const host of root.querySelectorAll('*')) appendShadow(host);
     return matches;
   }
-  function select(selectors) {
-    let nodes = [document];
+  const needsEngines = Symbol('needs engines');
+  function queryEngine(part, nodes, root) {
+    if (inspect.engines?.count !== engineCount) throw needsEngines;
+    return inspect.engines.queryPart(part, nodes, root);
+  }
+  // Browser CSS gives Playwright's result unless the selector could look above its root or through a shadow root.
+  function queryCSS({ query, part, native }, nodes, root) {
+    if (!part) return [...new Set(nodes.flatMap(el => queryOpenRoots(el, query)))];
+    if (!native || nodes.length !== 1 || nodes[0].nodeType !== Node.DOCUMENT_NODE) return queryEngine(part, nodes, root);
+    for (const el of nodes[0].querySelectorAll('*')) if (el.shadowRoot) return queryEngine(part, nodes, root);
+    return [...nodes[0].querySelectorAll(query)];
+  }
+  function select(selectors, root = document) {
+    const captured = selectors.findIndex(selector => selector.capture);
+    if (captured !== -1) {
+      const last = selectors.at(-1).pick ? selectors.at(-1) : undefined;
+      const inner = selectors.slice(captured + 1, last && -1);
+      if ([...selectors.slice(0, captured), ...inner].some(({ kind }) => kind === 'nth')) {
+        throw new Error("Can't query n-th element in a request with the capture.");
+      }
+      const matches = select([...selectors.slice(0, captured), { ...selectors[captured], capture: undefined }], root)
+        .filter(el => !inner.length || select(inner, el).length);
+      return last ? matches.slice(0, 1) : matches;
+    }
+    let nodes = [root];
     for (const selector of selectors) {
       const { kind, query, index, name, includeHidden, level } = selector;
       if (kind === 'or') {
@@ -508,15 +538,16 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
         const node = nodes.at(index);
         nodes = node ? [node] : [];
       } else if (kind === 'filter') {
-        nodes = nodes.filter(el => (!selector.leaf || !el.matches('script,style,noscript,head,head *'))
-          && match(assertionText(el), query));
-        if (selector.leaf) {
-          const ancestors = new Set();
-          for (const el of nodes) for (let parent = shadowParent(el); parent; parent = shadowParent(parent)) ancestors.add(parent);
-          nodes = nodes.filter(el => !ancestors.has(el));
-        }
+        nodes = nodes.filter(el => match(assertionText(el), query));
       } else if (kind === 'css') {
-        nodes = [...new Set(nodes.flatMap(el => queryOpenRoots(el, query)))];
+        nodes = queryCSS(selector, nodes, root);
+      } else if (kind === 'engine') {
+        nodes = queryEngine(selector.part, nodes, root);
+      } else if (kind === 'testId') {
+        const matchesId = query.pattern === undefined ? id => id === query.text
+          : id => id !== null && new RegExp(query.pattern, query.flags).test(id);
+        nodes = [...new Set(nodes.flatMap(el => queryOpenRoots(el, selector.attributes.map(name => '[' + name + ']').join())))]
+          .filter(el => selector.attributes.some(name => matchesId(el.getAttribute(name))));
       } else if (kind === 'frame') {
         nodes = nodes.flatMap(el => {
           if (el.tagName !== 'IFRAME' && el.tagName !== 'FRAME') return [];
@@ -535,7 +566,6 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
           if (kind === 'label') return match(label(el), query) && (el.labels?.length
             || el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby'));
           if (kind === 'placeholder') return el.hasAttribute('placeholder') && match(el.getAttribute('placeholder'), query);
-          if (kind === 'testId') return el.getAttribute('data-testid') === query;
           return !el.matches('script,style,noscript,head,head *') && match(assertionText(el), query);
         });
         if (kind === 'text') {
@@ -547,7 +577,14 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     }
     return nodes;
   }
-  const nodes = select(selectors);
+  let nodes;
+  try { nodes = select(selectors); }
+  catch (error) {
+    if (error === needsEngines) return 'bloodwright: needs engines';
+    throw error;
+  }
+  const removed = operation !== 'count' && nodes.length && selectors.find(({ part }) => part?.name.endsWith(':light'));
+  if (removed) throw new Error('"' + removed.part.name + '" selector is not supported');
   if (operation === 'elements') return nodes;
   if (operation === 'count') return nodes.length;
   if (operation === 'texts') return nodes.map(textOf);
@@ -1050,166 +1087,77 @@ function textQuery(value, exact = false) {
   return value instanceof RegExp ? { pattern: value.source, flags: value.flags } : { text: normalize(value), exact };
 }
 
-const unsupportedPseudoClasses = new Set(['visible', 'right-of', 'left-of', 'above', 'below', 'near', 'nth-match', 'text-matches']);
+const builtInEngines = new Set([
+  'css', 'css:light', 'xpath', 'xpath:light', 'text', 'text:light', 'id', 'id:light', 'data-testid', 'data-testid:light',
+  'data-test-id', 'data-test-id:light', 'data-test', 'data-test:light', 'nth', 'visible', 'role', 'internal:control', 'internal:has',
+  'internal:has-not', 'internal:has-text', 'internal:has-not-text', 'internal:and', 'internal:or', 'internal:chain',
+  'internal:attr', 'internal:label', 'internal:text', 'internal:role', 'internal:testid', 'internal:describe',
+]);
+const customEngines = new Map();
+let testIdAttribute = 'data-testid';
+/** Playwright's `selectors`: the custom engines and test ID attribute of every page in this process. */
+export const selectors = {
+  async register(name, script, { contentScript = false } = {}) {
+    if (customEngines.has(name)) throw new Error('selectors.register: "' + name + '" selector engine has been already registered');
+    if (!/^[a-zA-Z_0-9-]+$/.test(name)) throw new Error('Selector engine name may only contain [a-zA-Z0-9_] characters');
+    if (builtInEngines.has(name) || name === 'zs') throw new Error('"' + name + '" is a predefined selector engine');
+    const source = typeof script === 'function' ? scriptSource(script) : typeof script === 'string' ? script
+      : script.content ?? await readFile(script.path, 'utf8');
+    customEngines.set(name, { source, contentScript });
+  },
+  setTestIdAttribute(name) { testIdAttribute = name; },
+};
 
-// Split on a top-level separator, leaving quotes, escapes, brackets and parentheses intact.
-function splitSelectorList(selector, separator) {
-  const parts = [];
-  let start = 0, depth = 0, quote = '';
-  for (let i = 0; i < selector.length; i++) {
-    const ch = selector[i];
-    if (quote) {
-      if (ch === '\\') i++;
-      else if (ch === quote) quote = '';
-    } else if (ch === '\\') i++;
-    else if (ch === '"' || ch === "'") quote = ch;
-    else if (ch === '[' || ch === '(') depth++;
-    else if ((ch === ']' || ch === ')') && depth > 0) depth--;
-    else if (ch === separator && depth === 0) {
-      parts.push(selector.slice(start, i));
-      start = i + 1;
-    }
+/** Installs the engines on the inspector function that `this` is. */
+const installEngines = () => 'function () { const engines = ' + enginesSource + ';'
+  + [...customEngines].map(([name, { source }]) => 'engines.register(' + JSON.stringify(name) + ', ' + source + '\n);').join('')
+  + 'engines.count = ' + customEngines.size + '; this.engines = engines; }';
+
+// Browser CSS reads these the same way as Playwright's own CSS engine does.
+const nativeFunctions = new Set(['not', 'is', 'where', 'has']);
+const isNative = list => list.every(({ simples }) => simples.every(({ selector }) => selector.functions.every(({ name, args }) =>
+  nativeFunctions.has(name) && args.length > 0 && args.every(arg => typeof arg === 'object' && isNative([arg])))));
+
+function selectorError(steps) {
+  // Steps with an id lead to the `Frame` that the selector belongs to, and are not part of the selector.
+  steps = steps.slice(steps.findLastIndex(({ kind, id }) => kind === 'frame' && id !== undefined) + 1);
+  const lastFrame = steps.findLastIndex(({ kind }) => kind === 'frame');
+  if (steps[0]?.kind === 'frame') return new Error('Selector cannot start with entering frame, select the iframe first');
+  if (lastFrame !== -1 && lastFrame === steps.length - 1) return new Error('Selector cannot end with entering frame');
+  if (steps.slice(0, lastFrame + 1).some(({ capture }) => capture)) {
+    return new Error('Can not capture the selector before diving into the frame. Only use * after the last frame has been selected');
   }
-  parts.push(selector.slice(start));
-  return parts;
+  if (steps.filter(({ capture }) => capture).length > 1) return new Error('Only one of the selectors can capture using * modifier');
+  for (const { kind, query, names = [] } of steps) {
+    if (kind === 'invalid') return query;
+    const unknown = names.find(name => !builtInEngines.has(name) && !customEngines.has(name));
+    if (unknown !== undefined) return new Error('Unknown engine "' + unknown + '" while parsing selector ' + query);
+    const nested = kind === 'or' && selectorError(query);
+    if (nested) return nested;
+  }
 }
+const inMainWorld = steps => steps.some(({ kind, query, names = [] }) => kind === 'or' ? inMainWorld(query)
+  : names.some(name => customEngines.get(name)?.contentScript === false));
 
-// A text engine argument: quoted text, /regex/flags, or bare text.
-function parseEngineValue(raw) {
-  const value = raw.trim();
-  if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.at(-1) === value[0]) {
-    let closedAt = -1;
-    for (let i = 1; i < value.length; i++) {
-      if (value[i] === '\\') i++;
-      else if (value[i] === value[0]) { closedAt = i; break; }
-    }
-    if (closedAt === value.length - 1) {
-      return { value: value.slice(1, -1).replace(/\\(["'\\])/g, '$1'), quoted: true };
-    }
-  }
-  const regex = /^\/(.+)\/([a-z]*)$/s.exec(value);
-  if (regex) {
-    try { return { regex: new RegExp(regex[1], regex[2]) }; } catch { /* fall through to plain text */ }
-  }
-  return { value, quoted: false };
-}
-
-// Compile one selector list item into runner selector steps.
-function parseSelectorPart(part) {
-  let css = part.trim();
-  if (!css) throw new Error('Invalid selector: empty selector');
-  if (css.startsWith('text=')) {
-    const { value, quoted, regex } = parseEngineValue(css.slice(5));
-    if (regex) return [{ kind: 'text', query: textQuery(regex) }];
-    return [{ kind: 'text', query: textQuery(value, quoted) }];
-  }
-  const engine = /^([a-z][a-z-]*)=/.exec(css);
-  if (engine) {
-    if (engine[1] === 'css') css = css.slice(4);
-    else throw new Error('Unsupported selector engine "' + engine[1] + '="');
-  }
-  const steps = [];
-  let filters = [];
-  let base = '', index = 0, depth = 0, quote = '';
-  const flush = () => {
-    const trimmed = base.trim();
-    if (!trimmed && !filters.length) return;
-    steps.push(trimmed ? { kind: 'css', query: trimmed } : { kind: 'css', query: '*' });
-    for (const filter of filters) steps.push(filter);
-    base = '';
-    filters = [];
-  };
-  while (index < css.length) {
-    const ch = css[index];
-    if (quote) {
-      base += ch;
-      if (ch === '\\') {
-        if (index + 1 < css.length) base += css[++index];
-      } else if (ch === quote) quote = '';
-      index++;
-      continue;
-    }
-    if (ch === '\\') {
-      base += ch;
-      if (index + 1 < css.length) base += css[++index];
-      index++;
-      continue;
-    }
-    if (ch === '"' || ch === "'") { quote = ch; base += ch; index++; continue; }
-    if (ch === '[') { depth++; base += ch; index++; continue; }
-    if (ch === ']') { if (depth > 0) depth--; base += ch; index++; continue; }
-    if (depth === 0 && filters.length > 0 && /\s|>|\+|~/.test(ch)) {
-      let next = index;
-      while (next < css.length && /\s/.test(css[next])) next++;
-      if (next >= css.length) break;
-      const combinator = css[next];
-      if (combinator === '+' || combinator === '~') {
-        throw new Error('Unsupported selector: sibling combinator "' + combinator + '" after text pseudo-class');
-      }
-      flush();
-      if (combinator === '>') {
-        next++;
-        while (next < css.length && /\s/.test(css[next])) next++;
-        base = ':scope > ';
-      }
-      index = next;
-      continue;
-    }
-    if (ch === ':' && depth === 0) {
-      if (css[index + 1] === ':') { base += '::'; index += 2; continue; }
-      const name = /^:([a-z][a-z-]*)/i.exec(css.slice(index))?.[1]?.toLowerCase();
-      const open = name && css[index + 1 + name.length] === '(' ? index + 1 + name.length : -1;
-      if (name && open !== -1) {
-        // Find the matching close parenthesis, honoring quotes.
-        let end = open + 1, inner = 0, innerQuote = '';
-        for (; end < css.length; end++) {
-          const c = css[end];
-          if (innerQuote) {
-            if (c === '\\') end++;
-            else if (c === innerQuote) innerQuote = '';
-          } else if (c === '"' || c === "'") innerQuote = c;
-          else if (c === '(') inner++;
-          else if (c === ')') { if (inner === 0) break; inner--; }
-        }
-        if (end >= css.length) throw new Error('Invalid selector: unterminated :' + name + '()');
-        const arg = css.slice(open + 1, end);
-        if (name === 'has-text' || name === 'text' || name === 'text-is') {
-          const { value, regex } = parseEngineValue(arg);
-          const query = regex ? textQuery(regex) : textQuery(value, name === 'text-is');
-          filters.push(name === 'has-text' ? { kind: 'filter', query } : { kind: 'filter', query, leaf: true });
-          index = end + 1;
-          continue;
-        }
-        if (unsupportedPseudoClasses.has(name)) throw new Error('Unsupported selector engine ":' + name + '()"');
-        base += css.slice(index, end + 1);
-        index = end + 1;
-        continue;
-      }
-      if (name && unsupportedPseudoClasses.has(name)) throw new Error('Unsupported selector engine ":' + name + '"');
-    }
-    base += ch;
-    index++;
-  }
-  flush();
-  if (!steps.length) throw new Error('Invalid selector: empty selector');
-  return steps;
-}
-
-// A Playwright selector string: a comma list of items, each with an optional engine prefix.
-function compileSelector(page, base, selector, options) {
+// A Playwright selector string as runner selector steps. As in Playwright, a bad selector fails when it is used.
+function compileSelector(selector) {
   if (typeof selector !== 'string') throw new TypeError('Selector must be a string');
-  const parts = selector.trimStart().startsWith('text=') ? [selector] : splitSelectorList(selector, ',');
-  const compiled = parts.map(parseSelectorPart);
-  let result;
-  if (compiled.every(steps => steps.length === 1 && steps[0].kind === 'css')) {
-    result = new Locator(page, [...base, { kind: 'css', query: compiled.map(steps => steps[0].query).join(', ') }]);
-  } else {
-    for (const steps of compiled) {
-      const candidate = new Locator(page, [...base, ...steps]);
-      result = result ? result.or(candidate) : candidate;
+  let parsed;
+  try { parsed = parseSelector(selector); } catch (error) { return [{ kind: 'invalid', query: error }]; }
+  return parsed.parts.map((part, index) => {
+    const capture = parsed.capture === index || undefined;
+    const names = [];
+    visitAllSelectorParts({ parts: [part] }, ({ name }) => names.push(name));
+    if (part.name === 'nth' && /^-?\d+$/.test(part.body)) return { kind: 'nth', index: Number(part.body), capture };
+    if (part.name === 'internal:control' && part.body === 'enter-frame') return { kind: 'frame' };
+    if (part.name === 'internal:control' && part.body === 'any-frame') {
+      return { kind: 'invalid', query: new Error('Unsupported selector: internal:control=any-frame') };
     }
-  }
-  return options === undefined ? result : result.filter(options);
+    if (part.name !== 'css') return { kind: 'engine', part, names, query: selector, capture };
+    const [{ simples }] = part.body;
+    const plain = part.body.length === 1 && simples.length === 1 && !simples[0].selector.functions.length;
+    return { kind: 'css', query: part.source, capture, ...(!plain && { part, native: isNative(part.body) }) };
+  });
 }
 
 const buttonBits = { left: 1, right: 2, middle: 4 };
@@ -1294,145 +1242,18 @@ class Mouse {
 }
 
 const scriptSource = (fn, arg) => typeof fn === 'function'
-  ? '(' + fn.toString() + ')(' + (JSON.stringify(arg) ?? 'undefined') + ')' : fn;
+  ? functionSource(fn) + '(' + argumentSource(encodeArgument(arg)) + ')' : fn;
 
 export async function initScriptSource(script, arg) {
   if (typeof script === 'object') script = script.content ?? await readFile(script.path, 'utf8');
   return scriptSource(script, arg);
 }
 
-function decode(result) {
-  const special = result.unserializableValue;
-  if (special?.endsWith('n')) return BigInt(special.slice(0, -1));
-  return special === undefined ? result.value : Number(special);
-}
-
-function thrown(exceptionDetails) {
-  return new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-}
-
-async function evaluationResult(value) {
-  const seen = new WeakMap();
-  function visit(item) {
-    if (!item || typeof item !== 'object') return item;
-    // These cannot be copied. The result names them, as in Playwright.
-    const { window, Document, Node } = globalThis;
-    if (item === window) return 'ref: <Window>';
-    if (typeof Document === 'function' && item instanceof Document) return 'ref: <Document>';
-    if (typeof Node === 'function' && item instanceof Node) return 'ref: <Node>';
-    const type = Object.prototype.toString.call(item);
-    if (type === '[object DOMRect]' || type === '[object DOMRectReadOnly]') {
-      return DOMRectReadOnly.prototype.toJSON.call(item);
-    }
-    if (!Array.isArray(item) && type !== '[object Object]') return item;
-    if (seen.has(item)) return seen.get(item);
-    const copy = Array.isArray(item) ? new Array(item.length) : {};
-    seen.set(item, copy);
-    for (const key of Object.keys(item)) {
-      Object.defineProperty(copy, key, { value: visit(item[key]), enumerable: true });
-    }
-    return copy;
-  }
-  return visit(await value);
-}
-
-async function callElement(page, objectId, fn, arg, sessionId) {
-  const { result, exceptionDetails } = await page.sendTo(sessionId, 'Runtime.callFunctionOn', {
-    objectId,
-    functionDeclaration: 'function (arg) { return (' + evaluationResult + ')((' + fn.toString() + ')(this, arg)); }',
-    arguments: [{ value: arg }], awaitPromise: true, returnByValue: true, userGesture: true,
-  });
-  if (exceptionDetails) throw thrown(exceptionDetails);
-  return decode(result);
-}
-
-export class ElementHandle {
-  #page;
-  #objectId;
-  #frame;
-  #sessionId;
-
-  constructor(page, objectId, frame = page.mainFrame(), sessionId) {
-    this.#page = page;
-    this.#objectId = objectId;
-    this.#frame = frame;
-    this.#sessionId = sessionId;
-  }
-
-  asElement() { return this; }
-
-  async evaluate(fn, arg) {
-    if (!this.#objectId) throw new Error('ElementHandle is disposed');
-    return callElement(this.#page, this.#objectId, fn, arg, this.#sessionId);
-  }
-
-  /** The frame inside an iframe element, or null for another element. */
-  async contentFrame() {
-    if (!this.#objectId) throw new Error('ElementHandle is disposed');
-    const { node } = await this.#page.sendTo(this.#sessionId, 'DOM.describeNode', { objectId: this.#objectId });
-    return node.frameId && /^I?FRAME$/i.test(node.nodeName) ? this.#page.childFrame(node.frameId, this.#frame) : null;
-  }
-
-  async dispose() {
-    if (!this.#objectId) return;
-    const objectId = this.#objectId;
-    this.#objectId = undefined;
-    await this.#page.release(objectId, this.#sessionId);
-  }
-}
-
-/** A frame of a page. It keeps its identity while it navigates. */
-export class Frame {
-  #page;
-  #id;
-  #parent;
-  #url = '';
-  #name = '';
-  #detached = false;
-
-  constructor(page, id, parent = null) {
-    this.#page = page;
-    this.#id = id;
-    this.#parent = parent;
-  }
-
-  page() { return this.#page; }
-  parentFrame() { return this.#parent; }
-  childFrames() { return this.#page.frames().filter(frame => frame.parentFrame() === this); }
-  url() { return this.#parent ? this.#url : this.#page.url(); }
-  name() { return this.#name; }
-  isDetached() { return this.#detached || this.#page.isClosed(); }
-
-  navigated({ url, urlFragment = '', name }) {
-    this.#url = url + urlFragment;
-    if (name !== undefined) this.#name = name;
-  }
-  detach() { this.#detached = true; }
-
-  /** The CDP session of the frame's process, and its main world unless that is the session's default. */
-  async target() {
-    if (!this.#parent) return {};
-    return poll(async () => {
-      if (this.isDetached()) throw new Error('Frame was detached');
-      // A navigation can move the frame to another process.
-      const own = (await this.#page.oopifSessions()).find(({ frameId }) => frameId === this.#id);
-      if (own) return { sessionId: own.sessionId };
-      const { sessionId } = await this.#parent.target();
-      const contextId = await this.#page.getFrameDefaultContextId(sessionId, this.#id);
-      return contextId === undefined ? undefined : { sessionId, contextId };
-    }, this.#page.options.timeout, 'Timed out waiting for the frame to load', this.#page.signal);
-  }
-
-  async evaluate(expression, arg) { return this.#page.evaluateIn(await this.target(), expression, arg); }
-
-  /** Supports functions that return a DOM node. */
-  async evaluateHandle(expression, arg) {
-    const target = await this.target();
-    const result = await this.#page.evaluateIn(target, expression, arg, true);
-    if (result.subtype === 'node') return new ElementHandle(this.#page, result.objectId, this, target.sessionId);
-    if (result.objectId) await this.#page.release(result.objectId, target.sessionId);
-    throw new Error('evaluateHandle supports only functions that return a DOM node');
-  }
+/** Calls a function with an object that `Page.inspect()` or a handle returned. */
+function callElement(page, { objectId, sessionId, frameId }, fn, arg, byValue = true) {
+  const frame = page.frameById(frameId);
+  const handle = createHandle(page, frame, sessionId, { type: 'object', objectId });
+  return byValue ? handle.evaluate(fn, arg) : handle.evaluateHandle(fn, arg);
 }
 
 async function insertStyleTag({ url, content }) {
@@ -1455,7 +1276,7 @@ async function insertStyleTag({ url, content }) {
   return element;
 }
 
-async function setFiles(page, files, getElement) {
+async function setFiles(page, files, getElement, release = true) {
   const items = Array.isArray(files) ? files : [files];
   let paths, payloads, directory = false;
   if (items.length > 0 && items.every(item => typeof item === 'string')) {
@@ -1472,10 +1293,10 @@ async function setFiles(page, files, getElement) {
     });
   }
   const target = await getElement({ hasFiles: items.length > 0, multiple: items.length > 1, directory });
-  const { objectId, sessionId } = typeof target === 'string' ? { objectId: target, sessionId: undefined } : target;
+  const { objectId, sessionId } = target;
   try {
     if (paths) await page.sendTo(sessionId, 'DOM.setFileInputFiles', { files: paths, objectId });
-    else await callElement(page, objectId, (input, payloads) => {
+    else await callElement(page, target, (input, payloads) => {
       const transfer = new DataTransfer();
       for (const { name, mimeType, base64 } of payloads) {
         const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0));
@@ -1484,9 +1305,9 @@ async function setFiles(page, files, getElement) {
       input.files = transfer.files;
       input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
-    }, payloads, sessionId);
+    }, payloads);
   } finally {
-    await page.release(objectId, sessionId);
+    if (release) await page.release(objectId, sessionId);
   }
 }
 
@@ -1499,6 +1320,7 @@ export function checkHeaders(headers) {
 }
 
 const inspectSource = '(' + inspect + ')';
+const needsEngines = 'bloodwright: needs engines';
 const isoInspectorSource = "if(typeof location!=='undefined'&&location.href==='about:blank'){}else{globalThis.__bwInspect=" + inspectSource + ';}';
 const callInspector = 'function (args) { return (0, this)(args); }';
 
@@ -1531,15 +1353,33 @@ export class DownloadStore {
       const { promise, resolve } = Promise.withResolvers();
       this.#pending.set(guid, resolve);
       const file = join(this.#directory, guid);
+      let deleted = false;
       const path = async () => {
         const failure = await promise;
-        if (failure) throw new Error('Download failed: ' + failure);
+        if (failure) throw new Error(failure);
         return file;
       };
-      page.emit('download', {
+      const readable = async () => {
+        if (deleted) throw new Error(closedMessage());
+        return path();
+      };
+      page.announce('download', {
         page: () => page, url: () => url, suggestedFilename: () => suggestedFilename,
         path, failure: () => promise,
-        async saveAs(destination) { await copyFile(await path(), destination); },
+        async saveAs(destination) {
+          const source = await readable();
+          await mkdir(dirname(destination), { recursive: true });
+          await copyFile(source, destination);
+        },
+        createReadStream: async () => createReadStream(await readable()),
+        cancel: async () => {
+          await this.client.send('Browser.cancelDownload', { guid, browserContextId: this.browserContextId });
+        },
+        async delete() {
+          await path();
+          deleted = true;
+          await rm(file, { force: true });
+        },
       });
     } else if (method === 'Browser.downloadProgress' && params.state !== 'inProgress') {
       this.#pending.get(params.guid)?.(params.state === 'completed' ? null : params.state);
@@ -1587,12 +1427,17 @@ export class Page extends DirectPage {
   #childRuntimeEnabled = new Set();
   #network;
   #requests = new Map();
-  #pendingResponses = new Map();
+  #traffic = new PageNetwork(this, (...args) => this.announce(...args));
+  #messages = new PageMessages(this, (...args) => this.announce(...args));
+  #workers = new Map();
+  #dialog;
+  #enabledEvents = new Map();
   #networkLoader;
   #domContentLoaded = false;
   #lastNetworkActivity = performance.now();
   #networkIdle = false;
   #extraHeaders;
+  #opener;
 
   constructor(client, targetId, options, getScope, contextRoutes) {
     super(client, targetId);
@@ -1603,6 +1448,9 @@ export class Page extends DirectPage {
     this.mouse = new Mouse(this);
     this.#clock = new Clock(this, (fn, arg) => this.#addInitScript(scriptSource(fn, arg)));
     this.media = {};
+    manageListeners(this);
+    this.on('newListener', event => this.#listenerAdded(event));
+    this.on('removeListener', event => this.#listenerRemoved(event));
     this.on('protocol', (method, params) => {
       if (method === 'Runtime.executionContextCreated') {
         const ctx = params?.context;
@@ -1658,54 +1506,33 @@ export class Page extends DirectPage {
         for (const [id, request] of this.#requests) {
           if (request.frameId === params.frameId) removed = this.#requests.delete(id) || removed;
         }
-        for (const [id, pending] of this.#pendingResponses) {
-          if (pending.frameId === params.frameId) {
-            pending.resolve(false);
-            this.#pendingResponses.delete(id);
-          }
-        }
         if (removed && !this.#requests.size) this.#lastNetworkActivity = performance.now();
-      } else if (method === 'Network.responseReceived') {
-        if (this.listenerCount('response')) {
-          let resolve;
-          const finished = new Promise(done => { resolve = done; });
-          this.#pendingResponses.get(params.requestId)?.resolve(false);
-          this.#pendingResponses.set(params.requestId, { resolve, frameId: params.frameId });
-          this.emit('response', this.#response(params.requestId, params.response, finished));
-        }
       }
       if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
         if (this.#requests.delete(params.requestId) && !this.#requests.size) this.#lastNetworkActivity = performance.now();
-        this.#pendingResponses.get(params.requestId)?.resolve(method === 'Network.loadingFinished');
-        this.#pendingResponses.delete(params.requestId);
       }
-      if (method === 'Page.loadEventFired') this.emit('load', this);
+      this.#observe(method, params);
+      if (method === 'Page.loadEventFired') this.announce('load', this, { contextEvent: 'pageload' });
       else if (method === 'Page.domContentEventFired') {
         this.#domContentLoaded = true;
         this.emit('domcontentloaded', this);
       }
       else if (method === 'Inspector.targetCrashed') this.emit('crash', this);
-      else if (method === 'Runtime.exceptionThrown') this.emit('pageerror', thrown(params.exceptionDetails));
-      else if (method === 'Runtime.consoleAPICalled') this.emit('console', {
-        type: () => params.type,
-        text: () => params.args.map(arg => arg.value ?? arg.unserializableValue ?? arg.description ?? '').join(' '),
-        page: () => this,
-      });
-      else if (method === 'Page.javascriptDialogOpening') this.emit('dialog', {
-        type: () => params.type, message: () => params.message, defaultValue: () => params.defaultPrompt,
-        accept: promptText => this.send('Page.handleJavaScriptDialog', { accept: true, promptText }),
-        dismiss: () => this.send('Page.handleJavaScriptDialog', { accept: false }),
-      });
-      else if (method === 'Page.fileChooserOpened' && params.backendNodeId !== undefined) this.emit('filechooser', {
-        page: () => this, isMultiple: () => params.mode === 'selectMultiple',
-        setFiles: files => setFiles(this, files, async ({ multiple }) => {
-          if (multiple && params.mode !== 'selectMultiple') throw new Error('File input does not support multiple files');
-          const { object } = await this.send('DOM.resolveNode', { backendNodeId: params.backendNodeId });
-          return object.objectId;
-        }),
-      });
+      else if (method === 'Page.javascriptDialogOpening') this.#openDialog(params);
+      else if (method === 'Page.javascriptDialogClosed') this.#closeDialog();
+      else if (method === 'Page.fileChooserOpened' && params.backendNodeId !== undefined) void this.#fileChooser(params);
     });
-    this.on('frameprotocol', (method, params) => this.#trackFrames(method, params));
+    this.on('frameprotocol', (method, params, sessionId) => {
+      this.#trackFrames(method, params);
+      this.#observe(method, params, sessionId);
+      if (method === 'Page.javascriptDialogOpening') this.#openDialog(params, sessionId);
+    });
+    this.on('workerprotocol', (method, params, sessionId) => {
+      const worker = this.#workers.get(sessionId);
+      if (!worker) return;
+      if (method === 'Inspector.workerScriptLoaded') worker.started();
+      this.#observe(method, params, sessionId, worker);
+    });
     Object.assign(this.keyboard, {
       insertText: text => this.#insertText(text),
       type: async (text, { delay: pause = 0, signal = this.signal } = {}) => {
@@ -1718,18 +1545,112 @@ export class Page extends DirectPage {
     });
   }
 
+  #observe(method, params, sessionId, worker) {
+    this.#traffic.onProtocol(method, params, sessionId, worker);
+    this.#messages.onProtocol(method, params, sessionId, worker);
+  }
+
+  /** Emits an event on the page and its context, in Playwright's order. */
+  announce(event, value, { contextEvent = event, contextValue = value, pageFirst = false } = {}) {
+    const context = this.context?.();
+    const handled = pageFirst && this.emit(event, value);
+    const inContext = context?.emit(contextEvent, contextValue) ?? false;
+    return (pageFirst ? handled : this.emit(event, value)) || inContext;
+  }
+
+  #openDialog({ type, message, defaultPrompt, hasBrowserHandler }, sessionId) {
+    const answer = async (verb, params) => {
+      if (this.#dialog?.value !== dialog || this.#dialog.handled) throw new Error(`Cannot ${verb} dialog which is already handled!`);
+      this.#dialog.handled = true;
+      await this.sendTo(sessionId, 'Page.handleJavaScriptDialog', params);
+      this.#closeDialog();
+    };
+    const dialog = {
+      page: () => this, type: () => type, message: () => message, defaultValue: () => defaultPrompt ?? '',
+      accept: promptText => answer('accept', { accept: true, promptText }),
+      dismiss: () => answer('dismiss', { accept: false }),
+    };
+    this.#dialog = { value: dialog, handled: false };
+    if (!this.announce('dialog', dialog) && hasBrowserHandler !== false) {
+      void (type === 'beforeunload' ? dialog.accept() : dialog.dismiss()).catch(() => {});
+    }
+  }
+
+  #closeDialog() {
+    const dialog = this.#dialog?.value;
+    this.#dialog = undefined;
+    if (dialog) this.announce('dialogclosed', dialog);
+  }
+
+  mainFrameNavigated(frame) { this.announce('framenavigated', frame); }
+
+  // #openDialog answers the dialogs that nobody listens for.
+  handlesDialogs() { return true; }
+
+  targetFilter() { return [{ type: 'iframe' }, { type: 'worker' }]; }
+  workers() { return [...this.#workers.values()]; }
+
+  workerAttached(sessionId, { url }) {
+    const worker = new Worker(this, sessionId, url);
+    this.#workers.set(sessionId, worker);
+    const commands = [
+      ['Runtime.enable', {}], ['Network.enable', {}], ...this.frameCommands().filter(([method]) => method === 'Emulation.setUserAgentOverride'),
+      ['Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: [{ type: 'worker' }] }],
+      ['Runtime.runIfWaitingForDebugger', {}],
+    ];
+    for (const [method, params] of commands) void this.client.send(method, params, sessionId).catch(() => {});
+    this.emit('worker', worker);
+  }
+
+  workerDetached(sessionId) {
+    const worker = this.#workers.get(sessionId);
+    this.#workers.delete(sessionId);
+    worker?.close();
+  }
+
+  frameByContext(sessionId, contextId) {
+    const prefix = sessionId === undefined ? '' : sessionId + ':';
+    for (const [key, id] of this.#frameContexts) {
+      if (id === contextId && key.startsWith(prefix) && (prefix || !key.includes(':'))) return this.frameById(key.slice(prefix.length));
+    }
+  }
+
+  async requests() { return this.#traffic.requests(); }
+  networkRequest(requestId) { return this.#traffic.request(requestId); }
+  async consoleMessages({ filter } = {}) { return this.#messages.console.list(filter); }
+  async clearConsoleMessages() { this.#messages.console.clear(); }
+  async pageErrors({ filter } = {}) { return this.#messages.errors.list(filter); }
+  async clearPageErrors() { this.#messages.errors.clear(); }
+
+  async #fileChooser({ backendNodeId, frameId, mode }) {
+    const isMultiple = mode === 'selectMultiple';
+    const { object } = await this.send('DOM.resolveNode', { backendNodeId });
+    const element = createHandle(this, this.frameById(frameId), undefined, object);
+    this.emit('filechooser', {
+      page: () => this, isMultiple: () => isMultiple, element: () => element,
+      setFiles: files => setFiles(this, files, async ({ multiple }) => {
+        if (multiple && !isMultiple) throw new Error('File input does not support multiple files');
+        return element.remote();
+      }, false),
+    });
+  }
+
   #trackFrames(method, params) {
     if (method === 'Page.frameAttached') {
       const parent = this.#childFrames.get(params.parentFrameId)
         ?? (params.parentFrameId === this.sessionInfo().frameId ? this.mainFrame() : undefined);
-      if (parent) this.childFrame(params.frameId, parent);
+      if (parent && !this.#childFrames.has(params.frameId)) this.announce('frameattached', this.childFrame(params.frameId, parent));
     } else if (method === 'Page.frameNavigated') {
       const frame = params.frame.id === this.sessionInfo().frameId ? this.mainFrame() : this.#childFrames.get(params.frame.id);
       if (!frame) return;
       for (const child of frame.childFrames()) this.#detachFrame(child);
       frame.navigated(params.frame);
+      if (frame === this.mainFrame()) this.#messages.navigated();
+      else this.announce('framenavigated', frame);
     } else if (method === 'Page.navigatedWithinDocument') {
-      this.#childFrames.get(params.frameId)?.navigated({ url: params.url });
+      const frame = this.#childFrames.get(params.frameId);
+      frame?.navigated({ url: params.url });
+      if (frame) this.announce('framenavigated', frame);
     } else if (method === 'Page.frameDetached' && params.reason !== 'swap') {
       const frame = this.#childFrames.get(params.frameId);
       if (frame) this.#detachFrame(frame);
@@ -1737,6 +1658,8 @@ export class Page extends DirectPage {
   }
 
   async frameAttached(sessionId, frameId) {
+    for (const method of ['Network.enable', 'Log.enable']) void this.client.send(method, {}, sessionId).catch(() => {});
+    void Promise.resolve().then(() => this.getFrameDefaultContextId(sessionId, frameId));
     await this.client.send('Page.enable', {}, sessionId);
     const { frameTree } = await this.client.send('Page.getFrameTree', {}, sessionId);
     const add = ({ frame, childFrames = [] }, parent) => {
@@ -1751,6 +1674,7 @@ export class Page extends DirectPage {
     for (const child of frame.childFrames()) this.#detachFrame(child);
     for (const [id, known] of this.#childFrames) if (known === frame) this.#childFrames.delete(id);
     frame.detach();
+    this.announce('framedetached', frame);
   }
 
   childFrame(id, parent) {
@@ -1758,6 +1682,8 @@ export class Page extends DirectPage {
     if (!frame) this.#childFrames.set(id, frame = new Frame(this, id, parent));
     return frame;
   }
+
+  frameById(id) { return this.#childFrames.get(id) ?? this.mainFrame(); }
 
   createMainFrame() { return new Frame(this); }
   frames() { return [this.mainFrame(), ...this.#childFrames.values()]; }
@@ -1786,13 +1712,21 @@ export class Page extends DirectPage {
   }
 
   static async create(client, contextId, options, getScope, contextRoutes, closeContext) {
+    const targets = watchTargets(client);
+    await targets.ready;
     const { targetId } = await client.send('Target.createTarget', { url: 'about:blank', browserContextId: contextId });
+    return Page.open(client, { targetId, session: targets.session(targetId) }, options, getScope, contextRoutes, closeContext);
+  }
+
+  /** Prepares a page the browser attached to and then lets it run. `prepare` can add settings before its first script. */
+  static async open(client, { targetId, session }, options, getScope, contextRoutes, closeContext, prepare) {
     const page = new Page(client, targetId, options, getScope, contextRoutes);
+    page.openSession = () => session;
     page.#closeContext = closeContext;
     try {
       const viewport = options.viewport === undefined ? { width: 1280, height: 720 } : options.viewport;
       page.#viewport = viewport && { width: viewport.width, height: viewport.height };
-      const commands = [['Runtime.enable', {}], ['Emulation.setFocusEmulationEnabled', { enabled: true }]];
+      const commands = [['Runtime.enable', {}], ['Network.enable', {}], ['Log.enable', {}], ['Emulation.setFocusEmulationEnabled', { enabled: true }]];
       if (viewport) commands.push(['Emulation.setDeviceMetricsOverride', page.metrics(viewport)]);
       const { colorScheme, reducedMotion } = options;
       if (colorScheme !== undefined || reducedMotion !== undefined) {
@@ -1812,6 +1746,8 @@ export class Page extends DirectPage {
       }
       if (options.extraHTTPHeaders) await page.updateExtraHeaders();
       await page.routing.update();
+      await prepare?.(page);
+      await page.send('Runtime.runIfWaitingForDebugger');
       return page;
     } catch (error) {
       page.dispose();
@@ -1990,6 +1926,9 @@ export class Page extends DirectPage {
     await this.send('Network.setExtraHTTPHeaders', { headers: Object.fromEntries(headers.values()) });
   }
 
+  setOpener(page) { this.#opener = page; }
+  async opener() { return this.#opener && !this.#opener.isClosed() ? this.#opener : null; }
+
   async clearCache() { await this.send('Network.clearBrowserCache'); }
 
   send(method, params) {
@@ -2017,32 +1956,22 @@ export class Page extends DirectPage {
 
   dispose() {
     if (this.isClosed()) return;
-    for (const pending of this.#pendingResponses.values()) pending.resolve(false);
-    this.#pendingResponses.clear();
+    this.#traffic.dispose();
     this.routing.dispose();
     super.dispose();
-    this.emit('close', this);
+    for (const sessionId of [...this.#workers.keys()]) this.workerDetached(sessionId);
+    this.announce('close', this, { contextEvent: 'pageclose' });
   }
 
-  evaluate(expression, arg) { return this.evaluateIn({}, expression, arg); }
-
-  async evaluateIn({ sessionId, contextId }, expression, arg, handle = false) {
-    expression = typeof expression === 'function' ? scriptSource(expression, arg) : '(0, eval)(' + JSON.stringify(expression) + ')';
-    const { result, exceptionDetails } = await this.sendTo(sessionId, 'Runtime.evaluate', {
-      expression: handle ? expression : '(' + evaluationResult + ')(' + expression + ')',
-      contextId, awaitPromise: true, returnByValue: !handle, userGesture: true,
-    });
-    if (exceptionDetails) throw thrown(exceptionDetails);
-    return handle ? result : decode(result);
-  }
+  evaluate(expression, arg) { return this.mainFrame().evaluate(expression, arg); }
 
   /** Evaluates out of reach of the page's own overrides. */
   async evaluateIsolated(fn, arg) {
     const { result, exceptionDetails } = await this.send('Runtime.evaluate', {
-      contextId: await this.#ensureIsoContext(), expression: scriptSource(fn, arg), awaitPromise: true, returnByValue: true,
+      contextId: await this.#ensureIsoContext(), expression: resultSource(scriptSource(fn, arg)), awaitPromise: true, returnByValue: true,
     });
     if (exceptionDetails) throw thrown(exceptionDetails);
-    return decode(result);
+    return decodeResult(result);
   }
 
   async #installInspector() {
@@ -2110,6 +2039,8 @@ export class Page extends DirectPage {
 
   // One-shot reads have no retry loop of their own, and a redirect can replace several documents in a row.
   async inspect(args, options) {
+    const invalid = selectorError(args.selectors);
+    if (invalid) throw invalid;
     for (let attempt = 1; ; attempt++) {
       try { return await this.#inspect(args, options); }
       catch (error) {
@@ -2120,11 +2051,14 @@ export class Page extends DirectPage {
   }
 
   async #inspect(args, { returnByValue = true, userGesture = true } = {}) {
-    const payload = this.#motionPromise ? { ...args, motionEv: this.#motionEv } : args;
+    const payload = { ...args, engineCount: customEngines.size, ...(this.#motionPromise && { motionEv: this.#motionEv }) };
+    const mainWorld = !returnByValue || inMainWorld(args.selectors);
     if (hasFrameSelector(args.selectors)) {
-      return inspectAcrossFrames(this, payload, { returnByValue, userGesture }, { inspectSource, decode, thrown });
+      return inspectAcrossFrames(this, payload, { returnByValue, userGesture, mainWorld }, {
+        inspectSource, decode: remoteValue, thrown, needsEngines, installEngines,
+      });
     }
-    if (returnByValue && this.#isoInstalled && this.#isChromium() && this.url() !== 'about:blank') {
+    if (!mainWorld && this.#isoInstalled && this.#isChromium() && this.url() !== 'about:blank') {
       const expr = 'globalThis.__bwInspect ? globalThis.__bwInspect(' + JSON.stringify(payload) + ') : { __needIso: true }';
       for (let attempt = 0; attempt < 2; attempt++) {
         let contextId = this.#isoContextId;
@@ -2139,13 +2073,13 @@ export class Page extends DirectPage {
           });
         } catch (error) {
           if (this.#isoContextId === contextId) this.#isoContextId = undefined;
-          if (!attempt && /Could not find object with given id|Cannot find context with|Execution context was destroyed/.test(error.message)) {
+          if (!attempt && contextLost.test(error.message)) {
             continue;
           }
           throw error;
         }
         if (response.exceptionDetails) throw thrown(response.exceptionDetails);
-        const val = decode(response.result);
+        const val = remoteValue(response.result);
         if (val && typeof val === 'object' && val.__needIso) {
           if (this.#isoContextId === contextId) this.#isoContextId = undefined;
           try {
@@ -2154,6 +2088,14 @@ export class Page extends DirectPage {
           } catch {
             if (this.#isoContextId === contextId) this.#isoContextId = undefined;
           }
+          continue;
+        }
+        if (val === needsEngines) {
+          const installed = await this.send('Runtime.evaluate', {
+            contextId, expression: '(' + installEngines() + ').call(globalThis.__bwInspect)', returnByValue: true,
+          });
+          if (installed.exceptionDetails) throw thrown(installed.exceptionDetails);
+          attempt--;
           continue;
         }
         return val;
@@ -2169,13 +2111,19 @@ export class Page extends DirectPage {
         });
       } catch (error) {
         if (this.#inspector === inspector) this.#inspector = undefined;
-        if (attempt || !/Could not find object with given id|Cannot find context with|Execution context was destroyed/.test(error.message)) {
+        if (attempt || !contextLost.test(error.message)) {
           throw error;
         }
         continue;
       }
       if (response.exceptionDetails) throw thrown(response.exceptionDetails);
-      return returnByValue ? decode(response.result) : response.result;
+      if (response.result.value === needsEngines) {
+        const installed = await this.send('Runtime.callFunctionOn', { objectId: await inspector, functionDeclaration: installEngines() });
+        if (installed.exceptionDetails) throw thrown(installed.exceptionDetails);
+        attempt--;
+        continue;
+      }
+      return returnByValue ? remoteValue(response.result) : response.result;
     }
   }
 
@@ -2243,23 +2191,6 @@ export class Page extends DirectPage {
     return delay(operationTimeout(timeout), undefined, { signal: this.signal });
   }
 
-  #response(requestId, { url, status, statusText, headers }, finished) {
-    const names = Object.fromEntries(Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
-    let bytes;
-    const body = () => bytes ??= (async () => {
-      if (!await finished) throw new Error('Response body is unavailable: the request failed');
-      const result = await this.send('Network.getResponseBody', { requestId });
-      return Buffer.from(result.body, result.base64Encoded ? 'base64' : 'utf8');
-    })();
-    return {
-      url: () => url, status: () => status, statusText: () => statusText || STATUS_CODES[status] || '',
-      ok: () => status >= 200 && status < 300,
-      headers: () => ({ ...names }), allHeaders: async () => ({ ...names }),
-      headerValue: async name => Object.hasOwn(names, name.toLowerCase()) ? names[name.toLowerCase()] : null,
-      body, text: async () => (await body()).toString(), json: async () => JSON.parse((await body()).toString()),
-    };
-  }
-
   waitForResponse(urlOrPredicate, { timeout = this.options.timeout } = {}) {
     let predicate;
     if (typeof urlOrPredicate === 'function') predicate = urlOrPredicate;
@@ -2286,27 +2217,29 @@ export class Page extends DirectPage {
       const { promise, fail } = waitForEvent(this, event, {
         predicate, timeout, signal: options.signal, scope: this.signal,
         failures: [[this, 'close', closed], [this, 'crash', () => new Error('Page crashed')], [this.client, 'disconnect', closed]],
-        settled: () => {
-          if (event === 'filechooser' && !this.listenerCount(event) && !this.isClosed()) {
-            void super.send('Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
-          }
-        },
       });
-      void this.#enableEvent(event).catch(fail);
+      void this.#enabledEvents.get(event)?.catch(fail);
       return promise;
     });
     void promise.catch(() => {});
     return promise;
   }
 
-  async #enableEvent(event) {
-    if (event === 'download') {
-      this.#tainted = true;
-      await this.enableDownloads();
-    } else if (event === 'filechooser') {
-      this.#tainted = true;
-      await this.send('Page.setInterceptFileChooserDialog', { enabled: true });
-    } else if (event === 'response') await this.#ensureNetwork();
+  /** Some events need a browser setting while anyone listens. The browser applies it before later actions. */
+  #listenerAdded(event) {
+    if (this.listenerCount(event) || this.isClosed()) return;
+    let enabled;
+    if (event === 'download') enabled = this.enableDownloads?.();
+    else if (event === 'filechooser') enabled = super.send('Page.setInterceptFileChooserDialog', { enabled: true });
+    else return;
+    this.#tainted = true;
+    this.#enabledEvents.set(event, enabled);
+    void enabled?.catch(() => {});
+  }
+
+  #listenerRemoved(event) {
+    if (event !== 'filechooser' || this.listenerCount(event) || this.isClosed()) return;
+    void super.send('Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
   }
 
   async #addInitScript(source) {
@@ -2319,23 +2252,12 @@ export class Page extends DirectPage {
     return this.trackStep('page.addStyleTag()', async () => {
       if (path) content = await readFile(path, 'utf8') + '/*# sourceURL=' + path.replace(/\n/g, '') + '*/';
       if (!url && !content) throw new Error('Provide an object with a `url`, `path` or `content` property');
-      const { result, exceptionDetails } = await this.send('Runtime.evaluate', {
-        expression: scriptSource(insertStyleTag, { url, content }), awaitPromise: true, userGesture: true,
-      });
-      if (exceptionDetails) throw thrown(exceptionDetails);
-      return new ElementHandle(this, result.objectId);
+      return this.evaluateHandle(insertStyleTag, { url, content });
     });
   }
 
-  waitForFunction(fn, arg, { timeout = this.options.timeout } = {}) {
-    return this.trackStep('page.waitForFunction()', async () => (await poll(async () => {
-      try {
-        const value = await this.evaluate(fn, arg);
-        return value ? { value } : undefined;
-      } catch (error) {
-        if (!contextLost.test(error.message)) throw error;
-      }
-    }, timeout, 'Timed out waiting for function', this.signal, true)).value);
+  waitForFunction(fn, arg, options) {
+    return this.trackStep('page.waitForFunction()', () => this.mainFrame().waitForFunction(fn, arg, options));
   }
 
   setContent(html, { timeout = this.navigationTimeout } = {}) {
@@ -2410,33 +2332,17 @@ export class Page extends DirectPage {
 
   async #navigationResponse(navigate) {
     await this.#ensureNetwork();
-    const responses = new Map();
+    const requests = new Map();
     let loaderId;
     const onProtocol = (method, params) => {
-      if (method === 'Network.responseReceived' && params.type === 'Document'
-          && params.frameId === this.sessionInfo().frameId && /^https?:/.test(params.response.url)) {
-        responses.set(params.loaderId, params);
-      } else if (method === 'Page.frameNavigated' && !params.frame.parentId) {
-        loaderId = params.frame.loaderId;
-      }
+      if (method === 'Network.requestWillBeSent' && params.requestId === params.loaderId) {
+        requests.set(params.loaderId, this.#traffic.request(params.requestId));
+      } else if (method === 'Page.frameNavigated' && !params.frame.parentId) loaderId = params.frame.loaderId;
     };
     this.on('protocol', onProtocol);
     try {
       await navigate();
-      const received = responses.get(loaderId);
-      if (!received) return null;
-      const { requestId, response: { url, status, statusText, headers } } = received;
-      const names = Object.fromEntries(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
-      const bytes = this.send('Network.getResponseBody', { requestId })
-        .then(({ body, base64Encoded }) => Buffer.from(body, base64Encoded ? 'base64' : 'utf8'));
-      void bytes.catch(() => {});
-      return {
-        url: () => url, status: () => status, statusText: () => statusText || STATUS_CODES[status] || '',
-        ok: () => status >= 200 && status < 300,
-        headers: () => ({ ...names }), allHeaders: async () => ({ ...names }),
-        headerValue: async name => Object.hasOwn(names, name.toLowerCase()) ? names[name.toLowerCase()] : null,
-        body: () => bytes, text: async () => (await bytes).toString(), json: async () => JSON.parse((await bytes).toString()),
-      };
+      return requests.get(loaderId)?.existingResponse() ?? null;
     } finally {
       this.off('protocol', onProtocol);
     }
@@ -2472,7 +2378,7 @@ export class Page extends DirectPage {
   // Page methods use the first match unless `strict` or the context's `strictSelectors` is set. Locators are always strict.
   #target(selector, { strict = this.options.strictSelectors } = {}) {
     const locator = this.locator(selector);
-    return strict ? locator : locator.first();
+    return strict ? locator : new Locator(this, [...locator.selectors, { kind: 'nth', index: 0, pick: true }]);
   }
 
   click(selector, options) { return this.#target(selector, options).click(options); }
@@ -2514,8 +2420,11 @@ export class Locator {
     return this.#add('or', other.selectors);
   }
   filter({ hasText } = {}) { return hasText === undefined ? this : this.#add('filter', textQuery(hasText)); }
-  locator(css, options) { return compileSelector(this.page, this.selectors, css, options); }
-  frameLocator(selector) { return this.#add('css', selector).contentFrame(); }
+  locator(selector, options) {
+    const located = new Locator(this.page, [...this.selectors, ...compileSelector(selector)]);
+    return options === undefined ? located : located.filter(options);
+  }
+  frameLocator(selector) { return this.locator(selector).contentFrame(); }
   contentFrame() { return new FrameLocator(this.page, this.selectors); }
   getByRole(role, { name, exact, includeHidden, level } = {}) {
     return this.#add('role', role, { name: name === undefined ? undefined : textQuery(name, exact), includeHidden, level });
@@ -2523,7 +2432,9 @@ export class Locator {
   getByLabel(text, { exact } = {}) { return this.#add('label', textQuery(text, exact)); }
   getByText(text, { exact } = {}) { return this.#add('text', textQuery(text, exact)); }
   getByPlaceholder(text, { exact } = {}) { return this.#add('placeholder', textQuery(text, exact)); }
-  getByTestId(id) { return this.#add('testId', id); }
+  getByTestId(id) {
+    return this.#add('testId', id instanceof RegExp ? textQuery(id) : { text: id }, { attributes: testIdAttribute.split(',') });
+  }
 
   inspect(operation, value, options) {
     return this.page.inspect({ selectors: this.selectors, operation, value, ...options });
@@ -2666,28 +2577,48 @@ export class Locator {
       const result = await this.page.inspect({ selectors: this.selectors, operation, value }, {
         returnByValue: false, userGesture: false,
       });
-      if (result.objectId) return { objectId: result.objectId, sessionId: result.sessionId };
+      if (result.objectId) return result;
       this.#unique({ count: result.value });
       step.reason = 'element not found';
     }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + (step.reason ?? 'the page did not respond'), this.page.signal);
   }
 
-  evaluate(fn, arg, { timeout = this.page.options.timeout } = {}) {
-    return this.#step('evaluate', async step => {
-      const { objectId, sessionId } = await this.#element('element', undefined, timeout, step);
-      try {
-        return await callElement(this.page, objectId, fn, arg, sessionId);
-      } finally {
-        await this.page.release(objectId, sessionId);
-      }
+  #evaluate(method, fn, arg, timeout, byValue) {
+    return this.#step(method, async step => {
+      const element = await this.#element('element', undefined, timeout, step);
+      try { return await callElement(this.page, element, fn, arg, byValue); }
+      finally { await this.page.release(element.objectId, element.sessionId); }
+    });
+  }
+
+  evaluate(fn, arg, { timeout = this.page.options.timeout } = {}) { return this.#evaluate('evaluate', fn, arg, timeout, true); }
+  evaluateHandle(fn, arg, { timeout = this.page.options.timeout } = {}) {
+    return this.#evaluate('evaluateHandle', fn, arg, timeout, false);
+  }
+
+  elementHandle({ timeout = this.page.options.timeout } = {}) {
+    return this.#step('elementHandle', async step => {
+      const { frameId, sessionId, ...object } = await this.#element('element', undefined, timeout, step);
+      return createHandle(this.page, this.page.frameById(frameId), sessionId, object);
+    });
+  }
+
+  #elements() {
+    return this.page.inspect({ selectors: this.selectors, operation: 'elements' }, { returnByValue: false });
+  }
+
+  elementHandles() {
+    return this.#step('elementHandles', async () => {
+      const { frameId, sessionId, ...object } = await this.#elements();
+      return elementHandles(createHandle(this.page, this.page.frameById(frameId), sessionId, object));
     });
   }
 
   evaluateAll(fn, arg) {
     return this.#step('evaluateAll', async () => {
-      const { objectId, sessionId } = await this.page.inspect({ selectors: this.selectors, operation: 'elements' }, { returnByValue: false });
-      try { return await callElement(this.page, objectId, fn, arg, sessionId); }
-      finally { await this.page.release(objectId, sessionId); }
+      const elements = await this.#elements();
+      try { return await callElement(this.page, elements, fn, arg); }
+      finally { await this.page.release(elements.objectId, elements.sessionId); }
     });
   }
 

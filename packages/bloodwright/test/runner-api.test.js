@@ -217,7 +217,7 @@ test('page.waitForResponse matches by URL, glob, RegExp and predicate and reads 
       await page.goto('${origin}/');
       assert.equal((await firstResponse).status(), 200);
       await page.waitForTimeout(100);
-      assert.equal(getBodyCalls, 1);
+      assert.equal(getBodyCalls, 0);
 
       const byUrl = page.waitForResponse('${origin}/data');
       await page.evaluate(() => fetch('/data-other').then(r => r.text()));
@@ -228,9 +228,9 @@ test('page.waitForResponse matches by URL, glob, RegExp and predicate and reads 
       assert.equal(response.ok(), true);
       assert.equal(response.headers()['content-type'], 'application/json');
       assert.equal(await response.headerValue('Content-Type'), 'application/json');
-      assert.equal(getBodyCalls, 1);
+      assert.equal(getBodyCalls, 0);
       assert.deepEqual(await response.json(), { ok: true });
-      assert.equal(getBodyCalls, 2);
+      assert.equal(getBodyCalls, 1);
 
       const byGlob = page.waitForResponse('**/data-other');
       await page.evaluate(() => fetch('/data-other').then(r => r.text()));
@@ -257,7 +257,7 @@ test('page.waitForResponse matches by URL, glob, RegExp and predicate and reads 
       const res = await wait;
       const bodyPromise = res.text();
       await page.close();
-      await assert.rejects(bodyPromise, /Response body is unavailable/);
+      await assert.rejects(bodyPromise, /Target page, context or browser has been closed/);
     });
   `);
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /2 passed, 0 failed, 0 skipped/);
@@ -280,10 +280,10 @@ test('locator strings accept Playwright text engines and reject unsupported ones
       await expect(page.locator('button:has-text("Sign In")')).toHaveCount(2);
       await expect(page.locator('button[type=submit], button[type=button]')).toHaveCount(2);
       assert.equal(await page.locator('text=Test Course').count(), 1);
-      assert.throws(() => page.locator('xpath=//button'), /Unsupported selector engine "xpath="/);
-      assert.throws(() => page.locator('button:visible'), /Unsupported selector engine ":visible"/);
-      assert.throws(() => page.locator('button:has-text("Sign In"'), /unterminated :has-text\(\)/);
-      assert.throws(() => page.locator('div:has-text("Cart") + p'), /sibling combinator/);
+      assert.equal(await page.locator('xpath=//button').count(), 2);
+      assert.equal(await page.locator('button:visible').count(), 2);
+      await assert.rejects(page.locator('button:has-text("Sign In"').count(), /while parsing css selector/);
+      assert.equal(await page.locator('p:has-text("Test") + h1').count(), 1);
     });
   `);
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
@@ -1146,7 +1146,7 @@ test('runner clock controls real browser time, timers, and animation frames acro
     test('fixed and system times change Date without rearranging scheduled timers', async ({ page }) => {
       await page.clock.setFixedTime(epoch);
       await page.evaluate(() => setTimeout(() => { window.fixedResult = [Date.now(), +new Date(), performance.now()]; }, 15));
-      const result = await page.waitForFunction('window.fixedResult', undefined, { timeout: 2_000 });
+      const result = await (await page.waitForFunction('window.fixedResult', undefined, { timeout: 2_000 })).jsonValue();
       assert.deepEqual(result.slice(0, 2), [epoch, epoch]);
       assert.ok(result[2] >= 15);
 
@@ -1475,7 +1475,7 @@ test('runner page, keyboard, mouse, locator, and matcher APIs drive a real brows
         }
         setTimeout(() => { window.ready = 7; }, 100);
       });
-      expect(await page.waitForFunction(offset => window.ready && window.ready + offset, 1)).toBe(8);
+      expect(await (await page.waitForFunction(offset => window.ready && window.ready + offset, 1)).jsonValue()).toBe(8);
 
       const box = page.locator('#box');
       expect(await box.boundingBox()).toEqual({ x: 10, y: 20, width: 100, height: 50 });
