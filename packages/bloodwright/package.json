@@ -96,6 +96,8 @@
     "runner-loader.js",
     "runner-aria.js",
     "runner-clock.js",
+    "runner-expect.js",
+    "runner-expect-library.js",
     "runner-frames.js",
     "runner-page.js",
     "runner-route.js",
@@ -159,6 +161,8 @@
     "typescript": "~5.9.3"
   },
   "dependencies": {
+    "@jest/expect-utils": "30.2.0",
+    "jest-matcher-utils": "30.2.0",
     "tldts": "^7.6.10",
     "yaml": "^2.9.1"
   },

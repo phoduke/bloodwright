@@ -318,7 +318,7 @@ test('config discovery loads TypeScript, filters tests and applies project, fixt
         expect(await page.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches)).toBe(true);
         expect(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches)).toBe(true);
         expect(await page.evaluate(() => localStorage.getItem('role'))).toBe('config');
-        await assert.rejects(expect.poll(() => 0).toBe(1), /Expected polled/);
+        await assert.rejects(expect.poll(() => 0).toBe(1), /Timeout \\d+ms exceeded/);
         expect(info.retry).toBe(1);
       });
       test('smoke independent', ({}, info) => expect(info.retry).toBe(0));
