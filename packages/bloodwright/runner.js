@@ -9,13 +9,13 @@ import { MessageChannel } from 'node:worker_threads';
 import { launchDirect } from './direct.js';
 import { shareBrowser, sharedBrowserClient } from './shared-browser.js';
 import { operationTimeout } from './launcher.js';
-import { DownloadStore, expect as pageExpect, initScriptSource, Page } from './runner-page.js';
+import { DownloadStore, expect as pageExpect, initScriptSource, Page, selectors } from './runner-page.js';
 import { Routes } from './runner-route.js';
 import { APIRequestContext, createRequestContext, request } from './runner-request.js';
 import { applyStorageState, saveStorageState } from './runner-storage.js';
 import { assertions, loadConfig, projectOptions, startWebServers, workerCount } from './runner-config.js';
 
-export { ElementHandle, Frame, FrameLocator, Locator, Page } from './runner-page.js';
+export { ElementHandle, Frame, FrameLocator, Locator, Page, selectors } from './runner-page.js';
 export { defineConfig } from './runner-config.js';
 export { devices } from './runner-devices.js';
 export { request };
@@ -144,7 +144,7 @@ function createTest(fixtures = new Map()) {
       const optionKey = fixtures.get(key)?.optionKey;
       const isBuiltIn = ['viewport', 'baseURL', 'colorScheme', 'reducedMotion', 'storageState', 'extraHTTPHeaders',
         'headless', 'timezoneId', 'isMobile', 'javaScriptEnabled', 'defaultBrowserType', 'ignoreHTTPSErrors',
-        'geolocation', 'permissions', 'userAgent'].includes(key);
+        'geolocation', 'permissions', 'userAgent', 'testIdAttribute'].includes(key);
       if (!isBuiltIn && !optionKey) {
         throw new Error('Unsupported lightweight runner fixture option: ' + key);
       }
@@ -809,6 +809,7 @@ async function executeWorker(units, options, workerIndex, shutdown, shared) {
 
     const pageOptions = Object.assign({ timeout: info.timeout }, options.use, ...entry.groups.map(group => group.options));
     const fixtureOptions = new Map(entry.groups.flatMap(group => [...group.fixtureOptions]));
+    selectors.setTestIdAttribute(pageOptions.testIdAttribute || 'data-testid');
     const headless = options.cliHeadless ?? pageOptions.headless ?? options.headless ?? true;
     const defaultBrowser = browserFor(headless);
     function getContext(browserFixture) {
