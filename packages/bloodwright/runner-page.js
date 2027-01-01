@@ -519,6 +519,22 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   if (operation === 'assertion-text') return { count: 1, text: assertionText(el) };
   const doc = el.ownerDocument;
   const view = doc.defaultView;
+  if (operation === 'viewport-ratio') {
+    const { setTimeout, requestAnimationFrame } = globalThis[Symbol.for('bloodwright.clock')]?.native ?? globalThis;
+    const ratio = await new Promise(resolve => {
+      const finish = result => {
+        observer.disconnect();
+        resolve(result);
+      };
+      const observer = new IntersectionObserver(([entry]) => finish(entry.intersectionRatio));
+      observer.observe(el);
+      // The observer runs with a frame, which a headless browser may not produce without a request.
+      requestAnimationFrame(() => {});
+      // A page that renders no frames has no answer yet, and the caller tries again until its timeout.
+      setTimeout(() => finish(null), 500);
+    });
+    return { count: 1, ratio };
+  }
   if (operation === 'css') {
     const style = styleOf(el);
     return { count: 1, css: style.getPropertyValue(value) || String(style[value] ?? '') };
@@ -2913,6 +2929,12 @@ export function expect(actual, negated = false, signal) {
         return result.count ? result.editable === editable : undefined;
       }),
       toBeFocused: state('toBeFocused', () => read(result => result.focused)),
+      toBeInViewport: ({ ratio = 0, timeout } = {}) => retry('toBeInViewport', ratio || undefined, timeout, async () => {
+        const visible = await read(result => result.ratio, undefined, 'viewport-ratio');
+        if (visible === null) return undefined;
+        // As in Playwright, a missing element is not in the viewport.
+        return visible > 0 && visible > ratio - 1e-9;
+      }),
       toHaveCSS: (name, expected, { timeout } = {}) => retry('toHaveCSS', expected, timeout,
         () => read(({ css }) => matchesExact(css, expected), name, 'css')),
     } : page ? {
