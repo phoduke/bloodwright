@@ -111,9 +111,9 @@ test('use, context and launch options without an effect are rejected, or warn wh
   const load = use => projectOptions({ projects: [{ use }] }, process.cwd(), undefined, /\.spec\.js$/);
   const proxy = { server: 'http://proxy.example' };
   const context = { acceptDownloads: false, bypassCSP: true, clientCertificates: [{ origin: 'https://a.example' }], contrast: 'more',
-    forcedColors: 'active', httpCredentials: { username: 'a', password: 'b' }, locateOnlyVisible: true, proxy, serviceWorkers: 'block' };
+    forcedColors: 'active', locateOnlyVisible: true, proxy, serviceWorkers: 'block' };
   const rejected = { ...context, actionTimeout: 1, browserName: 'firefox', connectOptions: { wsEndpoint: 'ws://a.example' },
-    defaultBrowserType: 'webkit', navigationTimeout: 1, reuseContext: true, testIdAttribute: 'data-id' };
+    defaultBrowserType: 'webkit', reuseContext: true, testIdAttribute: 'data-id' };
   for (const [key, value] of Object.entries(rejected)) {
     assert.throws(() => load({ [key]: value }), new RegExp('settings: use\\.' + key + '\\.'));
   }
@@ -196,6 +196,39 @@ test('use, context and launch options reach the browser', live, async t => {
     `,
   });
   for (const workers of ['1', '2']) assert.match((await run(dir, '--workers', workers, '--executable-path', chrome)).stdout, /4 passed, 0 failed/);
+});
+
+test('httpCredentials and navigationTimeout apply from config use and new contexts', live, async t => {
+  const server = createServer((request, response) => {
+    if (request.url === '/slow') return;
+    const allowed = request.headers.authorization === 'Basic ' + Buffer.from('user:pass').toString('base64');
+    response.writeHead(allowed ? 200 : 401, { 'www-authenticate': 'Basic realm="test"' }).end('body');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const baseURL = 'http://127.0.0.1:' + server.address().port;
+  const dir = await fixture(t, {
+    'playwright.config.mjs': `export default { use: { baseURL: '${baseURL}', httpCredentials: { username: 'user', password: 'pass' }, navigationTimeout: 300 } };`,
+    'auth.spec.mjs': `
+      import assert from 'node:assert/strict';
+      import { test } from '@playwright/test';
+      test('fixtures', async ({ page, request }) => {
+        assert.equal((await page.goto('/')).status(), 200);
+        assert.equal((await request.get('/')).status(), 200);
+        await assert.rejects(page.goto('/slow'), { name: 'TimeoutError' });
+      });
+      test.describe('override', () => {
+        test.use({ httpCredentials: { username: 'user', password: 'wrong' } });
+        test('wrong password', async ({ page }) => { assert.equal((await page.goto('/')).status(), 401); });
+      });
+      test('new context', async ({ browser }) => {
+        const context = await browser.newContext({ httpCredentials: { username: 'user', password: 'pass' } });
+        assert.equal((await (await context.newPage()).goto('${baseURL}/')).status(), 200);
+        await context.close();
+      });
+    `,
+  });
+  assert.match((await run(dir, '--executable-path', chrome)).stdout, /3 passed, 0 failed/);
 });
 
 test('ignoreHTTPSErrors opens a page with a self-signed certificate', live, async t => {
@@ -338,8 +371,8 @@ test('context init scripts and offline settings apply to current and future page
         assert.equal(await otherPage.evaluate(() => globalThis.initialized), undefined);
         assert.equal(await otherPage.evaluate(() => navigator.onLine), true);
         await other.close();
-        await assert.rejects(other.setOffline(true), /Browser context is closed/);
-        await assert.rejects(other.addInitScript(''), /Browser context is closed/);
+        await assert.rejects(other.setOffline(true), /context or browser has been closed/);
+        await assert.rejects(other.addInitScript(''), /context or browser has been closed/);
 
         await context.setOffline(false);
         for (const tab of [page, future]) {
@@ -379,7 +412,7 @@ test('context grants Chromium permissions by origin without leaking to other con
         await tab.goto(url);
         assert.notEqual(await status(tab, 'clipboard-read'), 'granted');
         await other.close();
-        await assert.rejects(other.grantPermissions(['clipboard-read']), /Browser context is closed/);
+        await assert.rejects(other.grantPermissions(['clipboard-read']), /context or browser has been closed/);
       });
     `,
   });

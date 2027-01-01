@@ -7,10 +7,10 @@ const isDefault = (value, fallback) => value === undefined || value === fallback
 const shared = { repeatEach: 1, respectGitIgnore: false };
 // Browser context options that have no effect yet, under `use`, `use.contextOptions` and browser.newContext().
 const context = { acceptDownloads: true, bypassCSP: false, clientCertificates: [], contrast: null, forcedColors: null,
-  httpCredentials: undefined, locateOnlyVisible: false, proxy: undefined, serviceWorkers: 'allow' };
+  locateOnlyVisible: false, proxy: undefined, serviceWorkers: 'allow' };
 const contextOutput = { logger: undefined, recordHar: undefined, recordVideo: undefined };
 const errors = {
-  use: { ...context, actionTimeout: 0, browserName: 'chromium', connectOptions: undefined, defaultBrowserType: 'chromium', navigationTimeout: 0,
+  use: { ...context, actionTimeout: 0, browserName: 'chromium', connectOptions: undefined, defaultBrowserType: 'chromium',
     reuseContext: false, testIdAttribute: 'data-testid' },
   launch: { proxy: undefined, slowMo: 0 },
   config: { ...shared, build: undefined, failOnFlakyTests: false, globalSetup: undefined, globalTeardown: undefined, globalTimeout: 0,
