@@ -154,3 +154,13 @@ test('test IDs and custom engines work as in Playwright', live, t => passesOnBot
     await assert.rejects(selectors.register('css', '({})'), /"css" is a predefined selector engine/);
   });
 `, chrome));
+
+test('testIdAttribute and strictSelectors apply from the config', live, t => passesOnBothTools(t, `
+  import assert from 'node:assert/strict';
+  import { test } from '@playwright/test';
+  test('config', async ({ page }) => {
+    await page.setContent('<p data-testid=one>1</p><p data-qa=one>2</p>');
+    assert.equal(await page.getByTestId('one').textContent(), '2');
+    await assert.rejects(page.textContent('p'), /strict mode violation/);
+  });
+`, chrome, { testIdAttribute: 'data-qa', contextOptions: { strictSelectors: true } }));
