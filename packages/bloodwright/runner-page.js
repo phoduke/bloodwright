@@ -396,7 +396,7 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   const roles = {
     A: 'link', AREA: 'link', BUTTON: 'button', LI: 'listitem', UL: 'list', OL: 'list', DL: 'list',
     DT: 'term', DD: 'definition', TEXTAREA: 'textbox', OPTION: 'option', OUTPUT: 'status',
-    TABLE: 'table', TR: 'row', TD: 'cell', TH: 'columnheader', IMG: 'img', NAV: 'navigation',
+    TABLE: 'table', TR: 'row', IMG: 'img', NAV: 'navigation',
     MAIN: 'main', ARTICLE: 'article', ASIDE: 'complementary', DIALOG: 'dialog', SEARCH: 'search', FIELDSET: 'group',
     SUMMARY: 'button', PROGRESS: 'progressbar', METER: 'meter', HR: 'separator',
   };
@@ -422,6 +422,30 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
         return el.list ? 'combobox' : el.type === 'search' ? 'searchbox' : 'textbox';
       }
       return;
+    }
+    if (el.tagName === 'TH') {
+      const scope = el.getAttribute('scope');
+      if (scope === 'col' || scope === 'colgroup') return 'columnheader';
+      if (scope === 'row' || scope === 'rowgroup') return 'rowheader';
+      const next = el.nextElementSibling;
+      const prev = el.previousElementSibling;
+      if (!next && !prev) {
+        const row = el.parentElement;
+        if (row?.tagName === 'TR') {
+          const table = row.closest('table');
+          if (table && table.rows.length <= 1) return;
+        }
+        return 'columnheader';
+      }
+      const isHeader = cell => cell?.tagName === 'TH';
+      const isNonEmptyData = cell => cell?.tagName === 'TD' && (!!cell.textContent?.trim() || cell.children.length > 0);
+      if (isHeader(next) && isHeader(prev)) return 'columnheader';
+      if (isNonEmptyData(next) || isNonEmptyData(prev)) return 'rowheader';
+      return 'columnheader';
+    }
+    if (el.tagName === 'TD') {
+      const tableRole = el.closest('table')?.getAttribute('role')?.trim().split(/\s+/)[0];
+      return tableRole === 'grid' || tableRole === 'treegrid' ? 'gridcell' : 'cell';
     }
     return roles[el.tagName];
   }
