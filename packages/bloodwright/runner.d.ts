@@ -8,6 +8,7 @@ interface FilePayload { name: string; mimeType: string; buffer: Buffer }
 
 interface Finders {
   locator(selector: string, options?: { hasText?: Text }): Locator;
+  frameLocator(selector: string): FrameLocator;
   getByRole(role: string, options?: TextOptions & { name?: Text; includeHidden?: boolean }): Locator;
   getByLabel(text: Text, options?: TextOptions): Locator;
   getByText(text: Text, options?: TextOptions): Locator;
@@ -48,15 +49,26 @@ export interface RouteOverrides {
   headers?: Record<string, string | undefined>;
   postData?: string | Uint8Array;
 }
+export interface RouteFetchOptions extends Timed {
+  url?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  postData?: APIRequestOptions['data'] | Uint8Array;
+  maxRedirects?: number;
+  maxRetries?: number;
+}
+export interface RouteFulfillOptions {
+  response?: APIResponse;
+  status?: number; headers?: Record<string, string>; contentType?: string;
+  body?: string | Uint8Array; json?: unknown; path?: string;
+}
 export interface Route {
   request(): Request;
+  fetch(options?: RouteFetchOptions): Promise<APIResponse>;
   continue(overrides?: RouteOverrides): Promise<void>;
   fallback(overrides?: RouteOverrides): Promise<void>;
   abort(errorCode?: string): Promise<void>;
-  fulfill(options?: {
-    status?: number; headers?: Record<string, string>; contentType?: string;
-    body?: string | Uint8Array; json?: unknown; path?: string;
-  }): Promise<void>;
+  fulfill(options?: RouteFulfillOptions): Promise<void>;
 }
 export type RouteHandler = (route: Route, request: Request) => unknown;
 interface Routing {
@@ -133,6 +145,7 @@ export interface Response extends ResponseMetadata {
 export class Page implements Finders {
   private constructor();
   readonly clock: Clock;
+  readonly request: APIRequestContext;
   keyboard: {
     down(key: string): Promise<void>;
     up(key: string): Promise<void>;
@@ -160,6 +173,7 @@ export class Page implements Finders {
     fn: string | ((arg: Arg) => Result), arg?: Arg, options?: Timed
   ): Promise<Awaited<Result>>;
   locator: Finders['locator'];
+  frameLocator: Finders['frameLocator'];
   getByRole: Finders['getByRole'];
   getByLabel: Finders['getByLabel'];
   getByText: Finders['getByText'];
@@ -186,19 +200,31 @@ export class Page implements Finders {
   goto(url: string, options?: Timed): Promise<Response | null>;
   reload(options?: Timed): Promise<Response | null>;
   waitForLoadState(state?: 'load' | 'domcontentloaded' | 'networkidle', options?: Timed): Promise<void>;
+  waitForURL(url: string | RegExp | ((url: URL) => boolean),
+    options?: Timed & { waitUntil?: 'commit' | 'load' | 'domcontentloaded' | 'networkidle' }): Promise<void>;
   send<Result = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<Result>;
   title(): Promise<string>;
   url(): string;
   content(): Promise<string>;
+  addStyleTag(options: { url?: string; path?: string; content?: string }): Promise<ElementHandle<HTMLLinkElement | HTMLStyleElement>>;
   evaluate<Result = unknown>(expression: string): Promise<Result>;
   evaluate<Result>(fn: () => Result): Promise<Awaited<Result>>;
   evaluate<Result, Arg>(fn: (arg: Arg) => Result, arg: Arg): Promise<Awaited<Result>>;
   close(): Promise<void>;
 }
 
+export class ElementHandle<Element = any> {
+  private constructor();
+  evaluate<Result>(fn: (element: Element) => Result): Promise<Awaited<Result>>;
+  evaluate<Result, Arg>(fn: (element: Element, arg: Arg) => Result, arg: Arg): Promise<Awaited<Result>>;
+  dispose(): Promise<void>;
+}
+
 export class Locator implements Finders {
   private constructor();
   locator: Finders['locator'];
+  frameLocator: Finders['frameLocator'];
+  contentFrame(): FrameLocator;
   getByRole: Finders['getByRole'];
   getByLabel: Finders['getByLabel'];
   getByText: Finders['getByText'];
@@ -232,6 +258,7 @@ export class Locator implements Finders {
   selectOption(values: SelectOption | readonly SelectOption[], options?: Timed): Promise<string[]>;
   textContent(options?: Timed): Promise<string | null>;
   innerText(options?: Timed): Promise<string>;
+  innerHTML(options?: Timed): Promise<string>;
   inputValue(options?: Timed): Promise<string>;
   getAttribute(name: string, options?: Timed): Promise<string | null>;
   count(): Promise<number>;
@@ -239,6 +266,21 @@ export class Locator implements Finders {
   allTextContents(): Promise<string[]>;
   isVisible(): Promise<boolean>;
   waitFor(options?: Timed & { state?: 'attached' | 'detached' | 'hidden' | 'visible' }): Promise<void>;
+}
+
+export class FrameLocator implements Finders {
+  private constructor();
+  locator: Finders['locator'];
+  frameLocator: Finders['frameLocator'];
+  getByRole: Finders['getByRole'];
+  getByLabel: Finders['getByLabel'];
+  getByText: Finders['getByText'];
+  getByPlaceholder: Finders['getByPlaceholder'];
+  getByTestId: Finders['getByTestId'];
+  first(): FrameLocator;
+  last(): FrameLocator;
+  nth(index: number): FrameLocator;
+  owner(): Locator;
 }
 
 interface Assertions {
@@ -260,6 +302,7 @@ interface Assertions {
   toBeGreaterThanOrEqual(value: number | bigint): void;
   toBeLessThan(value: number | bigint): void;
   toBeLessThanOrEqual(value: number | bigint): void;
+  toBeCloseTo(expected: number, numDigits?: number): void;
   toThrow(expected?: string | RegExp | Error | Function): void;
   toMatchObject(value: object): void;
 }
@@ -297,6 +340,8 @@ export function expect(actual: () => unknown): CallbackAssertions;
 export function expect(actual: unknown): Assertions;
 export namespace expect {
   function poll(probe: () => unknown, options?: { timeout?: number; message?: string }): PollAssertions;
+  function stringContaining(value: string): { asymmetricMatch(actual: unknown): boolean };
+  function arrayContaining(value: readonly unknown[]): { asymmetricMatch(actual: unknown): boolean };
 }
 
 export interface TestInfo {
@@ -330,6 +375,7 @@ export interface APIRequestContextOptions extends APIRequestPolicy {
 type ParametersRecord = Record<string, string | number | boolean>;
 export interface APIRequestOptions extends APIRequestPolicy {
   headers?: Record<string, string>;
+  maxRetries?: number;
   params?: ParametersRecord | URLSearchParams | string;
   data?: string | Buffer | object | number | boolean | null;
   form?: ParametersRecord | URLSearchParams | string;
@@ -356,6 +402,7 @@ export interface RunnerUseOptions {
   viewport?: { width: number; height: number } | null;
   timezoneId?: string;
   isMobile?: boolean;
+  javaScriptEnabled?: boolean;
   defaultBrowserType?: DeviceDescriptor['defaultBrowserType'];
   baseURL?: string;
   colorScheme?: ColorScheme;
@@ -363,6 +410,7 @@ export interface RunnerUseOptions {
   storageState?: string | Partial<StorageState>;
   headless?: boolean;
   extraHTTPHeaders?: Record<string, string>;
+  ignoreHTTPSErrors?: boolean;
 }
 export interface Browser {
   newContext(options?: Omit<RunnerUseOptions, 'headless'>): Promise<BrowserContext>;
@@ -406,8 +454,16 @@ type FixtureDefinitions<Test, Worker, TestDeps, WorkerDeps> = {
 };
 
 type TestType<Test, Worker> = TestDefinition<Test & Worker> & {
-  describe: Describe & { skip: Describe; only: Describe; serial: Describe };
-  skip: TestDefinition<Test & Worker> & ((condition?: boolean, description?: string) => void);
+  describe: Describe & {
+    skip: Describe;
+    only: Describe;
+    serial: Describe;
+    configure(options: { mode?: 'default' | 'parallel' | 'serial'; retries?: number; timeout?: number }): void;
+  };
+  skip: TestDefinition<Test & Worker> & {
+    (condition?: boolean, description?: string): void;
+    (condition: Body<Test & Worker>, description?: string): void;
+  };
   only: TestDefinition<Test & Worker>;
   step<Result>(title: string, body: () => Result): Promise<Awaited<Result>>;
   setTimeout(timeout: number): void;
@@ -421,7 +477,8 @@ type TestType<Test, Worker> = TestDefinition<Test & Worker> & {
   ): TestType<Test & ExtraTest, Worker & ExtraWorker>;
 };
 export const test: TestType<{
-  page: Page; context: BrowserContext; request: APIRequestContext; isMobile: boolean; baseURL: string | undefined;
+  page: Page; context: BrowserContext; request: APIRequestContext; isMobile: boolean; javaScriptEnabled: boolean;
+  baseURL: string | undefined;
 },
   { browser: Browser; browserName: DeviceDescriptor['defaultBrowserType'] }>;
 export default test;

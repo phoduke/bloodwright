@@ -89,8 +89,10 @@ These are recorded Bloodwright `0.6.2` results on Ubuntu 22.04.5 x64 with stock,
 
 | Workload | Bloodwright | Playwright |
 | --- | ---: | ---: |
-| [Test runner, 80 specs / 4 workers](benchmarks/README.md#bloodwright-062-test-runner-comparison) | 2.96 s / 923 MiB | 16.95 s / 1,438 MiB |
+| [Synthetic test runner (80 identical-page specs, 4 workers)](benchmarks/README.md#bloodwright-062-test-runner-comparison) | 2.96 s / 923 MiB | 16.95 s / 1,438 MiB |
 | [Scripted MCP tasks, 25/25 successful attempts each](benchmarks/README.md#measured-results) | 377 ms / 203.6 MiB | 3,251 ms / 349.0 MiB |
+
+[**Real open-source suites (2 workers, parity-verified)**](benchmarks/README.md#real-open-source-suites-parity-verified): Bloodwright standalone was **1.09×–2.51× faster** than Playwright `1.66.1` on Chrome for Testing `156.0.8078.47`. Median wall times were 1.92 s vs 4.82 s for TodoMVC (24 tests), 21.39 s vs 28.05 s for the Mermaid DOM suite (63 tests), 4.49 s vs 6.66 s for SvelteKit hash routing (13 tests), and 4.13 s vs 4.48 s for Astro Alpine (3 tests). Speedups shrink when app or server startup dominates.
 
 The runner was compared with Playwright `1.66.1`, and the scripted tasks with Playwright MCP `0.0.88`. These measurements describe specific workloads, not expected results on other platforms or browsers. See [benchmark methods, raw results, and reproduction commands](benchmarks/README.md), including the [model-driven MCP comparison](benchmarks/README.md#aggregate-results).
 

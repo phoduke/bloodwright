@@ -23,6 +23,89 @@ async function spec(t, source) {
 
 const run = (path, ...args) => exec(process.execPath, [cli, 'test', path, ...args], { timeout: 40_000 });
 
+test('locators pierce nested open shadow roots for queries, pointer actions and text assertions', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+
+    test('locates and interacts only with reachable shadow targets', async ({ page }) => {
+      await page.setContent('<div id="outer"></div><div id="closed"></div>');
+      await page.evaluate(() => {
+        const outer = document.querySelector('#outer').attachShadow({ mode: 'open' });
+        outer.innerHTML = '<div id="inner"></div><div class="tooltip" id="second"></div>';
+        outer.querySelector('#second').attachShadow({ mode: 'open' }).innerHTML = '<span>Second tip</span>';
+        const inner = outer.querySelector('#inner').attachShadow({ mode: 'open' });
+        inner.innerHTML = '<button id="target"><span>Audit</span></button><div class="tooltip" hidden></div>';
+        const tooltip = inner.querySelector('.tooltip');
+        tooltip.attachShadow({ mode: 'open' }).innerHTML = '<style>span { color: red }</style><span>Audit details</span>';
+        const button = inner.querySelector('button');
+        button.addEventListener('mouseover', () => { tooltip.hidden = false; });
+        button.addEventListener('click', () => { button.dataset.clicked = 'yes'; });
+        document.querySelector('#closed').attachShadow({ mode: 'closed' }).innerHTML = '<button id="private">Private</button>';
+      });
+
+      const outer = page.locator('#outer');
+      const inner = outer.locator('#inner');
+      const button = inner.locator('#target');
+      const tooltip = inner.locator('.tooltip');
+      await expect(page.locator('#target')).toHaveCount(1);
+      await expect(outer.getByText('Audit', { exact: true })).toHaveCount(1);
+      await expect(tooltip).toBeHidden();
+      await button.hover();
+      await expect(tooltip).toBeVisible();
+      await button.click();
+      await expect(button).toHaveAttribute('data-clicked', 'yes');
+      await expect(tooltip).toHaveText('Audit details');
+      await expect(tooltip).toContainText('details');
+      await expect(outer.locator('.tooltip')).toHaveText(['Second tip', 'Audit details']);
+      await expect(outer.locator('.tooltip')).toContainText(['Second', 'details']);
+      assert.equal(await tooltip.textContent(), '');
+      assert.deepEqual(await outer.locator('.tooltip').allTextContents(), ['', '']);
+
+      const missing = inner.locator('#missing');
+      await expect(missing).toHaveCount(0);
+      await expect(page.locator('#closed').locator('#private')).toHaveCount(0);
+      await assert.rejects(missing.click({ timeout: 150 }), /element not found/);
+
+      const cover = inside => page.evaluate(inside => {
+        const root = document.querySelector('#outer').shadowRoot.querySelector('#inner').shadowRoot;
+        const blocker = document.createElement(inside ? 'aside' : 'main');
+        blocker.style.cssText = 'position:fixed;inset:0;z-index:9999';
+        (inside ? root : document.body).append(blocker);
+      }, inside);
+      await cover(true);
+      await assert.rejects(button.hover({ timeout: 150 }), /element covered by <aside>/);
+      await cover(false);
+      await assert.rejects(button.click({ timeout: 150 }), /element covered by <main>/);
+    });
+  `);
+  const { stdout } = await run(path, '--executable-path', executablePath, '--timeout', '5000');
+  assert.match(stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('pointer hit testing follows shadow roots on both sides of a frame boundary', live, async t => {
+  const path = await spec(t, `
+    import { expect, test } from '@playwright/test';
+    test('clicks a shadow button inside a shadow-hosted iframe', async ({ page }) => {
+      await page.setContent('<div id="host" style="padding:30px"></div>');
+      await page.evaluate(() => {
+        const host = document.querySelector('#host').attachShadow({ mode: 'open' });
+        host.innerHTML = '<iframe id="frame" style="border:6px solid"></iframe>';
+        const body = host.querySelector('iframe').contentDocument.body;
+        body.innerHTML = '<div id="inner"></div>';
+        const inner = body.querySelector('#inner').attachShadow({ mode: 'open' });
+        inner.innerHTML = '<button>Before</button>';
+        inner.querySelector('button').onclick = event => { event.currentTarget.textContent = 'After'; };
+      });
+      const frame = page.locator('#host').frameLocator('#frame');
+      await frame.locator('#inner').locator('button').click();
+      await expect(frame.locator('#inner')).toHaveText('After');
+    });
+  `);
+  const { stdout } = await run(path, '--executable-path', executablePath, '--timeout', '5000');
+  assert.match(stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
 test('held modifiers and locator pointer options reach mouse and key events', live, async t => {
   const path = await spec(t, `
     import assert from 'node:assert/strict';
@@ -97,6 +180,295 @@ test('implicit contentinfo and banner roles only apply outside sectioning landma
       await expect(page.getByRole('banner')).toHaveText('Site header');
       await expect(page.getByRole('contentinfo', { name: 'Totals' })).toHaveText('Groceries');
       await expect(page.getByRole('contentinfo', { name: 'Article footer' })).toHaveCount(0);
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('role locators use author-provided names for landmarks and dialogs', live, async t => {
+  const path = await spec(t, `
+    import { expect, test } from '@playwright/test';
+    test('landmark names', async ({ page }) => {
+      await page.setContent(
+        '<section aria-label="Overview">Introduction</section>'
+        + '<h2 id="details">Details</h2><section aria-labelledby="details" aria-label="Fallback">More info</section>'
+        + '<section title="Results"><p>Found three</p></section>'
+        + '<section>Unnamed section</section>'
+        + '<section aria-labelledby="missing" aria-label=" ">Unresolved section</section>'
+        + '<div role="region" aria-label="Summary">Recap</div>'
+        + '<div role="region"><p>Inner region text</p></div>'
+        + '<form aria-label="Feedback">Send comments</form><form>Unnamed form</form>'
+        + '<search title="Site search">Find pages</search>'
+        + '<fieldset><legend>Contact details</legend><label>Name <input></label></fieldset>'
+        + '<dialog open title="Confirmation">Are you sure?</dialog>'
+      );
+      await expect(page.getByRole('region', { name: 'Overview' })).toHaveText('Introduction');
+      await expect(page.getByRole('region', { name: 'Details' })).toHaveText('More info');
+      await expect(page.getByRole('region', { name: 'Results' })).toHaveText('Found three');
+      await expect(page.getByRole('region', { name: 'Summary' })).toHaveText('Recap');
+      await expect(page.getByRole('region', { name: 'Inner region text' })).toHaveCount(0);
+      await expect(page.getByRole('region')).toHaveCount(5);
+      await expect(page.getByRole('form', { name: 'Feedback' })).toHaveText('Send comments');
+      await expect(page.getByRole('form')).toHaveCount(1);
+      await expect(page.getByRole('search', { name: 'Site search' })).toHaveText('Find pages');
+      await expect(page.getByRole('group', { name: 'Contact details', exact: true })).toHaveCount(1);
+      await expect(page.getByRole('group', { name: 'Name' })).toHaveCount(0);
+      await expect(page.getByRole('dialog', { name: 'Confirmation' })).toHaveText('Are you sure?');
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('frame locators find and act inside positioned and nested same-origin frames', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    test('frame locators', async ({ page }) => {
+      await page.setContent('<main><iframe id="outer" style="margin:80px 0 0 120px;border:10px solid;width:380px;height:280px"></iframe>'
+        + '<iframe id="other"></iframe></main><iframe id="opaque"></iframe>');
+      await page.evaluate(() => {
+        const outer = document.querySelector('#outer').contentDocument;
+        outer.body.innerHTML = '<label>Name <input placeholder="Name here"></label>'
+          + '<div contenteditable="true">Original</div>'
+          + '<button>Save</button>'
+          + '<input type="checkbox" aria-label="Enabled">'
+          + '<iframe id="inner" style="margin:25px 0 0 45px;border:6px solid"></iframe>';
+        const save = outer.querySelector('button');
+        save.onclick = () => { save.textContent = outer.querySelector('input').value; };
+        const inner = outer.querySelector('#inner').contentDocument;
+        inner.body.innerHTML = '<button data-testid="nested" style="color:red">Nested</button>';
+        const nested = inner.querySelector('button');
+        nested.onclick = () => { nested.textContent = 'Nested clicked'; };
+        document.querySelector('#other').contentDocument.body.innerHTML = '<button>Other</button>';
+      });
+      await page.evaluate(() => new Promise(resolve => {
+        const frame = document.querySelector('#opaque');
+        frame.onload = resolve;
+        frame.src = 'data:text/html,<button>Opaque</button>';
+      }));
+      const outer = page.frameLocator('#outer');
+      const save = outer.getByRole('button', { name: 'Save' });
+      await expect(save).toBeVisible();
+      await expect(outer.getByText('Save', { exact: true })).toHaveText('Save');
+      await outer.getByLabel('Name').fill('Updated');
+      await expect(outer.getByPlaceholder('Name here')).toHaveValue('Updated');
+      const editable = outer.locator('[contenteditable]');
+      await editable.fill('Edited');
+      await expect(editable).toHaveText('Edited');
+      await editable.press('End');
+      await expect(editable).toBeFocused();
+      await save.click({ position: { x: 8, y: 8 } });
+      await expect(outer.locator('button', { hasText: 'Updated' })).toHaveText('Updated');
+      const checkbox = outer.getByRole('checkbox', { name: 'Enabled' });
+      await checkbox.check();
+      await expect(checkbox).toBeChecked();
+      await checkbox.uncheck();
+      await expect(checkbox).not.toBeChecked();
+
+      const nested = outer.frameLocator('#inner').getByTestId('nested');
+      await expect(nested).toHaveCSS('color', 'rgb(255, 0, 0)');
+      const expectedBox = await page.evaluate(() => {
+        const outer = document.querySelector('#outer');
+        const inner = outer.contentDocument.querySelector('#inner');
+        const button = inner.contentDocument.querySelector('button').getBoundingClientRect();
+        return {
+          x: outer.getBoundingClientRect().left + outer.clientLeft + inner.getBoundingClientRect().left + inner.clientLeft + button.x,
+          y: outer.getBoundingClientRect().top + outer.clientTop + inner.getBoundingClientRect().top + inner.clientTop + button.y,
+          width: button.width, height: button.height,
+        };
+      });
+      assert.deepEqual(await nested.boundingBox(), expectedBox);
+      await nested.click();
+      await expect(nested).toHaveText('Nested clicked');
+
+      const frames = page.frameLocator('main > iframe');
+      await expect(frames.first().owner()).toHaveAttribute('id', 'outer');
+      await expect(frames.last().getByRole('button')).toHaveText('Other');
+      await expect(frames.nth(1).owner()).toHaveAttribute('id', 'other');
+      await expect(frames.nth(1).getByRole('button')).toHaveText('Other');
+      const main = page.locator('main');
+      await expect(main.frameLocator('#outer').getByPlaceholder('Name here')).toHaveValue('Updated');
+      await expect(main.locator('#other').contentFrame().getByText('Other')).toBeVisible();
+      await expect(page.frameLocator('#opaque').getByRole('button')).toHaveText('Opaque');
+      await expect(page.frameLocator('main').locator('button')).toHaveCount(0);
+      await expect(frames.nth(2).locator('button')).toHaveCount(0);
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('frame locators find and act inside cross-origin, sandboxed, and nested frames', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import http from 'node:http';
+    import { expect, test } from '@playwright/test';
+
+    function startServer(handler) {
+      const server = http.createServer(handler);
+      return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({
+        port: server.address().port,
+        close: () => new Promise(done => server.close(done)),
+      })));
+    }
+
+    test('cross-origin and nested frame locators', async ({ page }) => {
+      const originC = await startServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(\`<!doctype html><style>body{margin:0}</style>
+          <button data-testid="deep-btn" style="margin:12px 0 0 18px;color:rgb(0, 128, 0)"
+            onclick="this.textContent='Deep clicked'">Deep</button>
+          <script>window.deepSecret = 'origin-c';</script>\`);
+      });
+      const originB = await startServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        if (req.url === '/same-child') {
+          res.end(\`<!doctype html><button onclick="this.textContent='Same child clicked'">Same child</button>\`);
+          return;
+        }
+        if (req.url === '/lazy') {
+          res.end(\`<!doctype html><button>Lazy loaded</button>\`);
+          return;
+        }
+        res.end(\`<!doctype html><style>body{margin:0}</style>
+          <label>Cross Name <input placeholder="Cross input"></label>
+          <div contenteditable="true">Cross editable</div>
+          <select aria-label="Color"><option value="r">Red</option><option value="b">Blue</option></select>
+          <input type="checkbox" aria-label="Cross check">
+          <input type="file" aria-label="Cross file">
+          <button id="save">Cross Save</button>
+          <button id="aux">Cross Aux</button>
+          <iframe id="deep" src="http://127.0.0.1:\${originC.port}/"
+            style="display:block;margin:20px 0 0 30px;border:0;padding:0;width:220px;height:100px"></iframe>
+          <iframe id="same-in-cross" src="/same-child" style="width:160px;height:50px"></iframe>
+          <script>
+            window.crossGlobal = 42;
+            const save = document.getElementById('save');
+            save.onclick = () => { save.textContent = document.querySelector('input').value; };
+            document.querySelector('input[type=file]').onchange = e => {
+              document.getElementById('aux').textContent = e.target.files[0]?.name ?? '';
+            };
+          </script>\`);
+      });
+      const originA = await startServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        if (req.url === '/same-outer') {
+          res.end(\`<!doctype html><style>body{margin:0}</style>
+            <iframe id="cross-in-same" src="http://127.0.0.1:\${originC.port}/"
+              style="margin:15px 0 0 25px;border:4px solid;width:200px;height:80px"></iframe>\`);
+          return;
+        }
+        res.end(\`<!doctype html><style>body{margin:0}</style>
+          <div style="position:relative">
+            <iframe id="cross" src="http://127.0.0.1:\${originB.port}/"
+              style="display:block;margin:40px 0 0 60px;border:0;padding:0;width:420px;height:360px"></iframe>
+            <div id="cover" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.2)"></div>
+          </div>
+          <iframe id="same-to-cross" src="/same-outer" style="width:260px;height:120px"></iframe>
+          <iframe id="sandboxed" sandbox="allow-scripts"
+            srcdoc="<button onclick=&quot;this.textContent='Sandboxed clicked'&quot;>Sandboxed</button>"></iframe>
+          <iframe id="hidden-cross" src="http://127.0.0.1:\${originC.port}/" style="display:none"></iframe>
+          <iframe id="lazy"></iframe>
+          <iframe id="offscreen" src="http://127.0.0.1:\${originC.port}/" style="display:block;margin-top:1600px;border:0;width:200px;height:80px"></iframe>\`);
+      });
+
+      try {
+        await page.goto(\`http://localhost:\${originA.port}/\`);
+
+        // 1. Cross-origin OOPIF queries, actions, focus, fill, selectOption, checkbox, file upload, evaluate, aria snapshot
+        const cross = page.frameLocator('#cross');
+        const save = cross.getByRole('button', { name: 'Cross Save' });
+        await expect(save).toBeVisible();
+        await cross.getByLabel('Cross Name').fill('Hello XO');
+        await expect(cross.getByPlaceholder('Cross input')).toHaveValue('Hello XO');
+        const editable = cross.locator('[contenteditable]');
+        await editable.fill('Edited XO');
+        await expect(editable).toHaveText('Edited XO');
+        await editable.press('End');
+        await expect(editable).toBeFocused();
+        await save.click();
+        await expect(cross.locator('#save')).toHaveText('Hello XO');
+
+        await cross.getByLabel('Color').selectOption('b');
+        await expect(cross.getByLabel('Color')).toHaveValue('b');
+
+        const checkbox = cross.getByRole('checkbox', { name: 'Cross check' });
+        await checkbox.check();
+        await expect(checkbox).toBeChecked();
+        await checkbox.uncheck();
+        await expect(checkbox).not.toBeChecked();
+
+        await cross.getByLabel('Cross file').setInputFiles({
+          name: 'notes.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('cross-origin'),
+        });
+        await expect(cross.locator('#aux')).toHaveText('notes.txt');
+
+        assert.equal(await cross.locator('#save').evaluate(el => el.tagName + ':' + window.crossGlobal), 'BUTTON:42');
+        assert.deepEqual(await cross.locator('button').evaluateAll(els => els.map(e => e.id)), ['save', 'aux']);
+        await expect(cross.locator('#save')).toMatchAriaSnapshot('- button "Hello XO"');
+        await expect(cross.locator('#save').or(cross.locator('#aux'))).toHaveCount(2);
+
+        // 2. Nested cross-origin -> cross-origin (Origin A -> Origin B -> Origin C)
+        const deep = cross.frameLocator('#deep').getByTestId('deep-btn');
+        await expect(deep).toBeVisible();
+        await expect(deep).toHaveCSS('color', 'rgb(0, 128, 0)');
+        const deepBox = await deep.boundingBox();
+        assert.ok(deepBox && deepBox.width > 0 && deepBox.height > 0);
+        // Expected x: #cross (60 margin) + #deep (30 margin) + button (18 margin) = 108
+        assert.equal(Math.round(deepBox.x), 108);
+        assert.equal(await deep.evaluate(() => window.deepSecret), 'origin-c');
+        await deep.click();
+        await expect(deep).toHaveText('Deep clicked');
+
+        // 3. Cross-origin -> same-origin child (Origin A -> Origin B -> Origin B)
+        const sameInCross = cross.frameLocator('#same-in-cross').getByRole('button', { name: 'Same child' });
+        await sameInCross.click();
+        await expect(sameInCross).toHaveText('Same child clicked');
+
+        // 4. Same-origin -> cross-origin child (Origin A -> Origin A -> Origin C)
+        const crossInSame = page.frameLocator('#same-to-cross').frameLocator('#cross-in-same').getByTestId('deep-btn');
+        await crossInSame.click();
+        await expect(crossInSame).toHaveText('Deep clicked');
+
+        // 5. Sandboxed iframe
+        const sandboxed = page.frameLocator('#sandboxed').getByRole('button', { name: 'Sandboxed' });
+        await sandboxed.click();
+        await expect(sandboxed).toHaveText('Sandboxed clicked');
+
+        // 6. Ancestor visibility propagation across cross-origin boundary
+        const hiddenDeep = page.frameLocator('#hidden-cross').getByTestId('deep-btn');
+        await expect(hiddenDeep).toBeHidden();
+        assert.equal(await hiddenDeep.boundingBox(), null);
+
+        // 7. owner(), contentFrame(), first()/last()/nth() with cross-origin frames
+        await expect(cross.owner()).toHaveAttribute('id', 'cross');
+        await expect(page.locator('#cross').contentFrame().locator('#save')).toHaveText('Hello XO');
+        const crossFrames = page.frameLocator('iframe[src]');
+        await expect(crossFrames.first().locator('#save')).toHaveText('Hello XO');
+        await expect(crossFrames.nth(2).getByTestId('deep-btn')).toBeHidden();
+        await expect(crossFrames.last().getByTestId('deep-btn')).toBeVisible();
+
+        // 8. Parent-document overlay blocks clicking inside cross-origin iframe
+        await page.evaluate(() => { document.getElementById('cover').style.display = 'block'; });
+        await assert.rejects(() => cross.locator('#aux').click({ timeout: 300 }), /Timed out|intercepts pointer|covered/);
+        await page.evaluate(() => { document.getElementById('cover').style.display = 'none'; });
+
+        // 9. Offscreen cross-origin iframe scrolls into view for click
+        const offscreenBtn = page.frameLocator('#offscreen').getByTestId('deep-btn');
+        await offscreenBtn.click();
+        await expect(offscreenBtn).toHaveText('Deep clicked');
+
+        // 10. Late-loading cross-origin iframe auto-waits
+        await page.evaluate(port => {
+          setTimeout(() => {
+            document.getElementById('lazy').src = \`http://127.0.0.1:\${port}/lazy\`;
+          }, 50);
+        }, originB.port);
+        await expect(page.frameLocator('#lazy').getByRole('button', { name: 'Lazy loaded' })).toBeVisible();
+      } finally {
+        await Promise.all([originA.close(), originB.close(), originC.close()]);
+      }
     });
   `);
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);

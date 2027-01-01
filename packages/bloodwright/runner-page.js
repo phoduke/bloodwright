@@ -12,6 +12,7 @@ import { matchesAriaSnapshot, parseAriaSnapshot } from './runner-aria.js';
 import { PageRoutes } from './runner-route.js';
 import { assertions } from './runner-config.js';
 import { Clock } from './runner-clock.js';
+import { hasFrameSelector, inspectAcrossFrames } from './runner-frames.js';
 
 function buildMotionTrackerSource(ev) {
   const q = JSON.stringify(ev + '_q');
@@ -301,7 +302,7 @@ async function poll(probe, timeout, message, signal, strict = false, intervals) 
   throw new Error(typeof message === 'function' ? message() : message);
 }
 
-async function inspect({ selectors, operation, value, remaining, previous, motionEv, readKey, position }) {
+async function inspect({ selectors, operation, value, remaining, previous, motionEv, readKey, position, frame }) {
   const normalize = text => String(text ?? '').replace(/\s+/g, ' ').trim();
   const match = (text, query) => {
     text = normalize(text);
@@ -310,18 +311,59 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   };
   const textOf = el => el.matches('input[type=button],input[type=submit],input[type=reset]')
     ? el.value : el.textContent;
+  function assertionText(el) {
+    if (el.matches?.('script,style,noscript,head,head *')) return '';
+    if (el.matches?.('input[type=button],input[type=submit],input[type=reset]')) return el.value;
+    let text = '';
+    for (const child of el.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) text += child.nodeValue;
+      else if (child.nodeType === Node.ELEMENT_NODE) text += assertionText(child);
+    }
+    return text + (el.shadowRoot ? assertionText(el.shadowRoot) : '');
+  }
+  const styleOf = (el, pseudo) => el.ownerDocument.defaultView.getComputedStyle(el, pseudo);
+  function frameChain(el) {
+    const frames = [];
+    for (let win = el.ownerDocument.defaultView; win && win !== window;) {
+      const frame = win.frameElement;
+      if (!frame) break;
+      frames.push(frame);
+      win = frame.ownerDocument.defaultView;
+    }
+    return frames;
+  }
+  function frameOffset(el) {
+    let x = frame?.offsetX ?? 0, y = frame?.offsetY ?? 0;
+    for (const host of frameChain(el)) {
+      const rect = host.getBoundingClientRect();
+      const style = styleOf(host);
+      x += rect.left + host.clientLeft + (parseFloat(style.paddingLeft) || 0);
+      y += rect.top + host.clientTop + (parseFloat(style.paddingTop) || 0);
+    }
+    return [x, y];
+  }
   const generated = (el, pseudo) => {
-    const content = getComputedStyle(el, pseudo).content;
+    const content = styleOf(el, pseudo).content;
     return /^".*"$/.test(content) ? content.slice(1, -1) : '';
   };
   const labelText = el => generated(el, '::before') + textOf(el) + generated(el, '::after');
-  const label = el => {
+  const ariaLabel = el => {
     const refs = el.getAttribute('aria-labelledby')?.trim().split(/\s+/)
       .map(id => el.ownerDocument.getElementById(id)).filter(Boolean);
     return normalize(refs?.length ? refs.map(labelText).join(' ') : '')
-      || normalize(el.getAttribute('aria-label')) || [...(el.labels ?? [])].map(labelText).join(' ');
+      || normalize(el.getAttribute('aria-label'));
   };
-  const accessibleName = el => {
+  const label = el => ariaLabel(el) || [...(el.labels ?? [])].map(labelText).join(' ');
+  const authorName = el => ariaLabel(el) || normalize(el.getAttribute('title'));
+  const authorNamedRoles = new Set([
+    'region', 'navigation', 'main', 'complementary', 'banner', 'contentinfo', 'form', 'search', 'dialog', 'alertdialog',
+  ]);
+  const accessibleName = (el, role) => {
+    if (authorNamedRoles.has(role)) return authorName(el);
+    if (role === 'group' && el.tagName === 'FIELDSET') {
+      const legend = el.querySelector(':scope > legend');
+      return ariaLabel(el) || (legend ? normalize(labelText(legend)) : '') || normalize(el.title);
+    }
     const labeled = normalize(label(el));
     if (labeled) return labeled;
     if (el.matches('textarea,input:not([type=button],[type=submit],[type=reset],[type=image],[type=hidden])')) {
@@ -333,13 +375,16 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     A: 'link', AREA: 'link', BUTTON: 'button', LI: 'listitem', UL: 'list', OL: 'list', DL: 'list',
     DT: 'term', DD: 'definition', TEXTAREA: 'textbox', OPTION: 'option', OUTPUT: 'status',
     TABLE: 'table', TR: 'row', TD: 'cell', TH: 'columnheader', IMG: 'img', NAV: 'navigation',
-    MAIN: 'main', ARTICLE: 'article', ASIDE: 'complementary', DIALOG: 'dialog',
+    MAIN: 'main', ARTICLE: 'article', ASIDE: 'complementary', DIALOG: 'dialog', SEARCH: 'search', FIELDSET: 'group',
     SUMMARY: 'button', PROGRESS: 'progressbar', METER: 'meter', HR: 'separator',
   };
   function role(el) {
     const explicit = el.getAttribute('role')?.trim().split(/\s+/)[0];
     if (explicit) return explicit;
     if (/^H[1-6]$/.test(el.tagName)) return 'heading';
+    if (el.tagName === 'SECTION' || el.tagName === 'FORM') {
+      return authorName(el) ? (el.tagName === 'SECTION' ? 'region' : 'form') : 'generic';
+    }
     if (el.tagName === 'FOOTER' || el.tagName === 'HEADER') {
       return el.parentElement?.closest('article, aside, main, nav, section, [role="article"], [role="complementary"], [role="main"], [role="navigation"], [role="region"]')
         ? 'generic' : el.tagName === 'FOOTER' ? 'contentinfo' : 'banner';
@@ -359,47 +404,80 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     return roles[el.tagName];
   }
   function visible(el) {
-    const style = getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    return style.visibility === 'visible' && rect.width > 0 && rect.height > 0;
+    const visibleRect = node => {
+      const rect = node.getBoundingClientRect();
+      return styleOf(node).visibility === 'visible' && rect.width > 0 && rect.height > 0;
+    };
+    return (frame ? frame.visible : true) && visibleRect(el) && frameChain(el).every(visibleRect);
   }
   function ariaHidden(el) {
-    if (el.closest('[aria-hidden="true"]')) return true;
-    if (getComputedStyle(el).visibility !== 'visible') return true;
-    for (let parent = el; parent; parent = parent.parentElement) {
-      if (getComputedStyle(parent).display === 'none') return true;
+    if (frame?.ariaHidden) return true;
+    for (const node of [el, ...frameChain(el)]) {
+      if (node.closest('[aria-hidden="true"]') || styleOf(node).visibility !== 'visible') return true;
+      for (let parent = node; parent; parent = parent.parentElement) {
+        if (styleOf(parent).display === 'none') return true;
+      }
     }
     return false;
   }
   const enabled = el => !el.matches(':disabled') && !el.closest('[aria-disabled="true"]');
   const checked = el => el.matches(':checked') || el.getAttribute('aria-checked') === 'true';
+  const shadowParent = el => el.parentElement ?? el.getRootNode().host;
+  function queryOpenRoots(root, query) {
+    const matches = [...root.querySelectorAll(query)];
+    function appendShadow(host) {
+      if (host.shadowRoot) matches.push(...queryOpenRoots(host.shadowRoot, query));
+    }
+    appendShadow(root);
+    for (const host of root.querySelectorAll('*')) appendShadow(host);
+    return matches;
+  }
   function select(selectors) {
     let nodes = [document];
     for (const selector of selectors) {
       const { kind, query, index, name, includeHidden } = selector;
       if (kind === 'or') {
-        nodes = [...new Set([...nodes, ...select(query)])].sort((a, b) =>
-          a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+        nodes = [...new Set([...nodes, ...select(query)])].sort((a, b) => {
+          if (a === b) return 0;
+          if (a.ownerDocument !== b.ownerDocument) {
+            const aPath = [...frameChain(a).reverse(), a], bPath = [...frameChain(b).reverse(), b];
+            const index = aPath.findIndex((node, i) => node !== bPath[i]);
+            if (index === -1) return -1;
+            if (!bPath[index]) return 1;
+            [a, b] = [aPath[index], bPath[index]];
+          }
+          return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+        });
       } else if (kind === 'nth') {
         const node = nodes.at(index);
         nodes = node ? [node] : [];
       } else if (kind === 'filter') {
-        nodes = nodes.filter(el => match(textOf(el), query));
+        nodes = nodes.filter(el => match(assertionText(el), query));
       } else if (kind === 'css') {
-        nodes = [...new Set(nodes.flatMap(el => [...el.querySelectorAll(query)]))];
+        nodes = [...new Set(nodes.flatMap(el => queryOpenRoots(el, query)))];
+      } else if (kind === 'frame') {
+        nodes = nodes.flatMap(el => {
+          if (el.tagName !== 'IFRAME' && el.tagName !== 'FRAME') return [];
+          try {
+            return el.contentDocument ? [el.contentDocument] : [];
+          } catch (error) {
+            if (error.name !== 'SecurityError') throw error;
+            return [];
+          }
+        });
       } else {
-        nodes = [...new Set(nodes.flatMap(el => [...el.querySelectorAll('*')]))].filter(el => {
+        nodes = [...new Set(nodes.flatMap(el => queryOpenRoots(el, '*')))].filter(el => {
           if (kind === 'role') return role(el) === query && (includeHidden || !ariaHidden(el))
-            && (!name || match(accessibleName(el), name));
+            && (!name || match(accessibleName(el, query), name));
           if (kind === 'label') return match(label(el), query) && (el.labels?.length
             || el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby'));
           if (kind === 'placeholder') return el.hasAttribute('placeholder') && match(el.getAttribute('placeholder'), query);
           if (kind === 'testId') return el.getAttribute('data-testid') === query;
-          return !el.matches('script,style,head,head *') && match(textOf(el), query);
+          return !el.matches('script,style,noscript,head,head *') && match(assertionText(el), query);
         });
         if (kind === 'text') {
           const ancestors = new Set();
-          for (const el of nodes) for (let parent = el.parentElement; parent; parent = parent.parentElement) ancestors.add(parent);
+          for (const el of nodes) for (let parent = shadowParent(el); parent; parent = shadowParent(parent)) ancestors.add(parent);
           nodes = nodes.filter(el => !ancestors.has(el));
         }
       }
@@ -410,6 +488,7 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   if (operation === 'elements') return nodes;
   if (operation === 'count') return nodes.length;
   if (operation === 'texts') return nodes.map(textOf);
+  if (operation === 'assertion-texts') return nodes.map(assertionText);
   if (operation === 'classes') return nodes.map(el => el.getAttribute('class') ?? '');
   if (operation === 'state') return { count: nodes.length, visible: nodes.length === 1 && visible(nodes[0]) };
   if (operation === 'element') return nodes.length === 1 ? nodes[0] : nodes.length;
@@ -428,8 +507,11 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   }
   if (nodes.length !== 1) return { count: nodes.length };
   let [el] = nodes;
+  if (operation === 'assertion-text') return { count: 1, text: assertionText(el) };
+  const doc = el.ownerDocument;
+  const view = doc.defaultView;
   if (operation === 'css') {
-    const style = getComputedStyle(el);
+    const style = styleOf(el);
     return { count: 1, css: style.getPropertyValue(value) || String(style[value] ?? '') };
   }
   if (operation === 'read') {
@@ -448,14 +530,17 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     if (readKey === 'value') return { count: 1, value: el.matches('input,textarea,select') ? el.value : undefined };
     if (readKey === 'attribute') return { count: 1, attribute: value === undefined ? undefined : el.getAttribute(value) };
     if (readKey === 'innerText') return { count: 1, innerText: el.innerText ?? textOf(el) };
-    if (readKey === 'box') {
+    if (readKey === 'innerHTML') return { count: 1, innerHTML: el.innerHTML };
+    const bounds = () => {
+      if (!el.getClientRects().length || styleOf(el).visibility !== 'visible' || (frame && !frame.inBox)) return null;
       const { x, y, width, height } = el.getBoundingClientRect();
-      return { count: 1, box: el.getClientRects().length && getComputedStyle(el).visibility === 'visible' ? { x, y, width, height } : null };
-    }
-    const { x, y, width, height } = el.getBoundingClientRect();
+      const [offsetX, offsetY] = frameOffset(el);
+      return { x: x + offsetX, y: y + offsetY, width, height };
+    };
+    if (readKey === 'box') return { count: 1, box: bounds() };
     return { count: 1, visible: visible(el), enabled: enabled(el), checked: checked(el),
       focused: el.getRootNode().activeElement === el,
-      box: el.getClientRects().length && getComputedStyle(el).visibility === 'visible' ? { x, y, width, height } : null,
+      box: bounds(),
       text: textOf(el), innerText: el.innerText ?? textOf(el),
       empty: el.matches('input,textarea') ? el.value === '' : !el.textContent?.trim(),
       value: el.matches('input,textarea,select') ? el.value : undefined,
@@ -466,7 +551,7 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   if (operation !== 'hover' && !enabled(el)) return blocked('element disabled');
   if (operation === 'focus') {
     el.focus?.();
-    return el.contains(document.activeElement) ? { count: 1 } : blocked('element not focusable');
+    return el.contains(doc.activeElement) ? { count: 1 } : blocked('element not focusable');
   }
   if (!visible(el)) return blocked('element not visible');
   if (operation === 'selectOption') {
@@ -508,10 +593,11 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     }
     el.focus();
     if (el.isContentEditable) {
-      const range = document.createRange();
+      const range = doc.createRange();
       range.selectNodeContents(el);
-      getSelection().removeAllRanges();
-      getSelection().addRange(range);
+      const selection = view.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
     } else el.select();
     return { count: 1 };
   }
@@ -523,18 +609,35 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   }
   function box() {
     const { x, y, width, height } = el.getBoundingClientRect();
-    return [x, y, width, height];
+    return [x, y, width, height, ...frameOffset(el)];
+  }
+  const isShadowRoot = node => node.nodeType === Node.DOCUMENT_FRAGMENT_NODE && node.host;
+  function elementAtPoint(target, x, y) {
+    const roots = [];
+    for (let root = target.getRootNode(); isShadowRoot(root); root = root.host.getRootNode()) roots.unshift(root);
+    let hit = target.ownerDocument.elementFromPoint(x, y);
+    for (const root of roots) {
+      if (hit !== root.host) break;
+      hit = root.elementsFromPoint(x, y)[0];
+    }
+    return hit;
+  }
+  function receivesPointer(hit) {
+    for (let node = hit; node; node = node.assignedSlot ?? (isShadowRoot(node) ? node.host : node.parentNode)) {
+      if (node === el) return true;
+    }
+    return false;
   }
   function clickPoint([x, y, width, height]) {
     if (position) return { x: x + el.clientLeft + position.x, y: y + el.clientTop + position.y };
-    let left = Math.max(0, x), right = Math.min(innerWidth, x + width);
-    let top = Math.max(0, y), bottom = Math.min(innerHeight, y + height);
+    let left = Math.max(0, x), right = Math.min(view.innerWidth, x + width);
+    let top = Math.max(0, y), bottom = Math.min(view.innerHeight, y + height);
     if (left >= right || top >= bottom) return;
     const center = () => ({ x: (left + right) / 2, y: (top + bottom) / 2 });
     const viewportPoint = center();
-    if (el.contains(document.elementFromPoint(viewportPoint.x, viewportPoint.y))) return viewportPoint;
-    for (let parent = el.parentElement; parent && parent !== document.scrollingElement; parent = parent.parentElement) {
-      const { overflowX, overflowY } = getComputedStyle(parent);
+    if (receivesPointer(elementAtPoint(el, viewportPoint.x, viewportPoint.y))) return viewportPoint;
+    for (let parent = el.parentElement; parent && parent !== doc.scrollingElement; parent = parent.parentElement) {
+      const { overflowX, overflowY } = styleOf(parent);
       if (overflowX === 'visible' && overflowY === 'visible') continue;
       const rect = parent.getBoundingClientRect();
       const clipX = rect.left + parent.clientLeft, clipY = rect.top + parent.clientTop;
@@ -551,11 +654,19 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   }
   function hitTest(point) {
     if (!point) return blocked('element outside the viewport');
-    const { x, y } = point;
-    const hit = document.elementFromPoint(x, y);
-    if (el.contains(hit)) return { count: 1, point };
-    const target = hit ? '<' + hit.localName + '>' : 'no element';
-    return blocked('element covered by ' + target + ' at (' + x + ', ' + y + ')');
+    let { x, y } = point;
+    const covered = hit => blocked('element covered by ' + (hit ? '<' + hit.localName + '>' : 'no element')
+      + ' at (' + x + ', ' + y + ')');
+    const hit = elementAtPoint(el, x, y);
+    if (!receivesPointer(hit)) return covered(hit);
+    for (const frame of frameChain(el)) {
+      const rect = frame.getBoundingClientRect();
+      x += rect.left + frame.clientLeft;
+      y += rect.top + frame.clientTop;
+      const frameHit = elementAtPoint(frame, x, y);
+      if (frameHit !== frame) return covered(frameHit);
+    }
+    return { count: 1, point: { x, y }, localPoint: point };
   }
   const sameBox = (a, b) => a.every((value, index) => value === b[index]);
   const timing = globalThis[Symbol.for('bloodwright.clock')]?.native ?? globalThis;
@@ -563,11 +674,27 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   const exitInt = () => { if (motionEv) document.dispatchEvent(new Event(motionEv + '_o')); };
   const internalRaf = cb => { enterInt(); try { return timing.requestAnimationFrame(cb); } finally { exitInt(); } };
   const internalSt = (cb, ms) => { enterInt(); try { return timing.setTimeout(cb, ms); } finally { exitInt(); } };
+  const paintOnlyProps = new Set([
+    'color', 'background-color',
+    'border-color', 'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
+    'outline-color',
+    'text-decoration', 'text-decoration-line', 'text-decoration-color', 'text-decoration-style', 'text-decoration-thickness',
+    'caret-color', 'cursor', 'accent-color',
+  ]);
+  const hoverAttributes = '[onmousemove],[onmouseenter],[onmouseover],[onmouseleave],[onmouseout],'
+    + '[onpointermove],[onpointerenter],[onpointerover],[onpointerleave],[onpointerout]';
+  const keyframeMeta = new Set(['offset', 'computedOffset', 'easing', 'composite']);
+  // A colour transition cannot move an element or change what is on top of it.
+  const isPaintOnlyAnimation = ({ effect }) => {
+    const frames = effect?.getKeyframes?.();
+    return Boolean(frames?.length) && frames.every(frame => Object.keys(frame).every(key => keyframeMeta.has(key)
+      || paintOnlyProps.has(key.replace(/[A-Z]/g, letter => '-' + letter.toLowerCase()))));
+  };
   const rootHasAnim = root => {
     if (!root || typeof root.getAnimations !== 'function') return false;
     const anims = root.getAnimations();
     for (let i = 0; i < anims.length; i++) {
-      if (anims[i].playState === 'running' || anims[i].pending) return true;
+      if ((anims[i].playState === 'running' || anims[i].pending) && !isPaintOnlyAnimation(anims[i])) return true;
     }
     return false;
   };
@@ -585,40 +712,6 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     }
     return false;
   };
-  if (previous) {
-    if (!sameBox(previous.box, box())) return blocked('element position not stable');
-    if (previous.recheckHover || hasAnim(el)) {
-      const settled = await new Promise(resolve => {
-        const timer = remaining === undefined ? undefined : internalSt(() => {
-          timing.cancelAnimationFrame(frame);
-          resolve(false);
-        }, Math.max(0, remaining));
-        let frame = internalRaf(() => {
-          const first = box();
-          if (!sameBox(previous.box, first)) {
-            timing.clearTimeout(timer);
-            resolve(false);
-            return;
-          }
-          frame = internalRaf(() => {
-            timing.clearTimeout(timer);
-            resolve(sameBox(first, box()));
-          });
-        });
-      });
-      if (!el.isConnected) return { count: 0 };
-      if (!settled) return blocked('element position not stable');
-    }
-    return hitTest(previous.point);
-  }
-  let scrolled = false;
-  let initial = hitTest(clickPoint(box()));
-  if (initial.reason) {
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    scrolled = true;
-    initial = hitTest(clickPoint(box()));
-  }
-  if (initial.reason) return initial;
   const probeDocMotion = doc => {
     if (!motionEv || !doc) return 0;
     const present = new Event(motionEv + '_p', { cancelable: true });
@@ -643,24 +736,58 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     }
     return sawTracked ? 1 : 0;
   };
+  const mayRunHoverCode = doc => {
+    const probe = new Event(motionEv + '_h', { cancelable: true });
+    doc.dispatchEvent(probe);
+    return !probe.defaultPrevented;
+  };
+  // The box comparison above already includes `:hover` styles. With no hover code to run, no moving
+  // animation, and no pending page timer or frame, nothing is left that could move the element later.
+  const hoverSettled = node => motionEv && !node.ownerDocument.querySelector(hoverAttributes)
+    && !mayRunHoverCode(node.ownerDocument) && node.ownerDocument.defaultView === window.top && probeTreeMotion(node) === 1;
+  if (previous) {
+    if (!sameBox(previous.box, box())) return blocked('element position not stable');
+    if (hasAnim(el) || (previous.recheckHover && !hoverSettled(el))) {
+      const settled = await new Promise(resolve => {
+        const timer = remaining === undefined ? undefined : internalSt(() => {
+          timing.cancelAnimationFrame(frame);
+          resolve(false);
+        }, Math.max(0, remaining));
+        let frame = internalRaf(() => {
+          const first = box();
+          if (!sameBox(previous.box, first)) {
+            timing.clearTimeout(timer);
+            resolve(false);
+            return;
+          }
+          frame = internalRaf(() => {
+            timing.clearTimeout(timer);
+            resolve(sameBox(first, box()));
+          });
+        });
+      });
+      if (!el.isConnected) return { count: 0 };
+      if (!settled) return blocked('element position not stable');
+    }
+    return hitTest(previous.localPoint);
+  }
+  let scrolled = false;
+  let initial = hitTest(clickPoint(box()));
+  if (initial.reason) {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    scrolled = true;
+    initial = hitTest(clickPoint(box()));
+  }
+  if (initial.reason) return initial;
   const noHoverEffect = (node, hitPoint) => {
     if (!motionEv) return false;
     const hoverProps = ['onmousemove', 'onmouseenter', 'onmouseover', 'onmouseleave', 'onmouseout',
       'onpointermove', 'onpointerenter', 'onpointerover', 'onpointerleave', 'onpointerout'];
-    const hoverAttrSel = '[onmousemove],[onmouseenter],[onmouseover],[onmouseleave],[onmouseout],'
-      + '[onpointermove],[onpointerenter],[onpointerover],[onpointerleave],[onpointerout]';
-    const safeHoverProps = new Set([
-      'color', 'background-color',
-      'border-color', 'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
-      'outline-color',
-      'text-decoration', 'text-decoration-line', 'text-decoration-color', 'text-decoration-style', 'text-decoration-thickness',
-      'caret-color', 'cursor', 'accent-color',
-    ]);
     const isPaintOnlyStyle = style => {
       if (!style) return false;
       for (let i = 0; i < style.length; i++) {
         const prop = style[i];
-        if (!prop || prop.startsWith('--') || !safeHoverProps.has(prop)) return false;
+        if (!prop || prop.startsWith('--') || !paintOnlyProps.has(prop)) return false;
       }
       return true;
     };
@@ -701,7 +828,7 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
       if (!prefix || /[\s>+~]$/.test(prefix)) return '*';
       return prefix;
     };
-    const startNode = (hitPoint && document.elementFromPoint(hitPoint.x, hitPoint.y)) || node;
+    const startNode = (hitPoint && node.ownerDocument.elementFromPoint(hitPoint.x, hitPoint.y)) || node;
     const affectedSet = new Set();
     const addChain = el => {
       for (let cur = el; cur && cur.nodeType === 1; ) {
@@ -779,14 +906,12 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
       const doc = w.document;
       if (!doc) return false;
       const isTargetDoc = (doc === node.ownerDocument);
-      const hEv = new Event(motionEv + '_h', { cancelable: true });
-      doc.dispatchEvent(hEv);
-      if (!hEv.defaultPrevented) return false;
+      if (mayRunHoverCode(doc)) return false;
       for (let i = 0; i < hoverProps.length; i++) {
         const k = hoverProps[i];
         if (w[k] != null || doc[k] != null) return false;
       }
-      if (doc.querySelector(hoverAttrSel)) return false;
+      if (doc.querySelector(hoverAttributes)) return false;
       if (doc.querySelector('template[shadowrootmode]')) return false;
       const sheets = doc.styleSheets;
       if (sheets) {
@@ -821,46 +946,25 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
   };
   const animBefore = hasAnim(el);
   const treeMotion = probeTreeMotion(el);
-  const canFastClick = (operation === 'click' || operation === 'check')
+  const canFastClick = !frame && view === window && (operation === 'click' || operation === 'check')
     && !scrolled && !animBefore && treeMotion === 1;
-  const hoverSafe = canFastClick ? noHoverEffect(el, initial.point) : false;
-  if (canFastClick && hoverSafe) {
-    return finishStability(box(), true, false);
-  }
+  const hoverSafe = canFastClick ? noHoverEffect(el, initial.localPoint) : false;
   const hoverGuardRejected = canFastClick && !hoverSafe;
   const stable = await new Promise(resolve => {
-    const initialBox = (!scrolled && !animBefore && treeMotion === 0 && !hoverGuardRejected && operation === 'click') ? box() : undefined;
     const timer = remaining === undefined ? undefined : internalSt(() => {
       timing.cancelAnimationFrame(frame);
       resolve();
     }, Math.max(0, remaining));
-    const compare = first => {
-      const second = box();
-      if (!sameBox(first, second)) {
-        timing.clearTimeout(timer);
-        resolve(undefined);
-        return;
-      }
-      if (initialBox && hasAnim(el)) {
-        frame = internalRaf(() => {
-          timing.clearTimeout(timer);
-          const third = box();
-          resolve(sameBox(second, third) ? third : undefined);
-        });
-        return;
-      }
-      timing.clearTimeout(timer);
-      resolve(second);
-    };
     let frame = internalRaf(() => {
-      if (initialBox) compare(initialBox);
-      else {
-        const first = box();
-        frame = internalRaf(() => compare(first));
-      }
+      const first = box();
+      frame = internalRaf(() => {
+        timing.clearTimeout(timer);
+        const second = box();
+        resolve(sameBox(first, second) ? second : undefined);
+      });
     });
   });
-  return finishStability(stable, false, hoverGuardRejected);
+  return finishStability(stable, canFastClick && hoverSafe, hoverGuardRejected);
 }
 
 function textQuery(value, exact = false) {
@@ -966,14 +1070,76 @@ function thrown(exceptionDetails) {
   return new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
 }
 
-async function callElement(page, objectId, fn, arg) {
-  const { result, exceptionDetails } = await page.send('Runtime.callFunctionOn', {
+async function evaluationResult(value) {
+  const seen = new WeakMap();
+  function visit(item) {
+    if (!item || typeof item !== 'object') return item;
+    const type = Object.prototype.toString.call(item);
+    if (type === '[object DOMRect]' || type === '[object DOMRectReadOnly]') {
+      return DOMRectReadOnly.prototype.toJSON.call(item);
+    }
+    if (!Array.isArray(item) && type !== '[object Object]') return item;
+    if (seen.has(item)) return seen.get(item);
+    const copy = Array.isArray(item) ? new Array(item.length) : {};
+    seen.set(item, copy);
+    for (const key of Object.keys(item)) {
+      Object.defineProperty(copy, key, { value: visit(item[key]), enumerable: true });
+    }
+    return copy;
+  }
+  return visit(await value);
+}
+
+async function callElement(page, objectId, fn, arg, sessionId) {
+  const { result, exceptionDetails } = await page.sendTo(sessionId, 'Runtime.callFunctionOn', {
     objectId,
-    functionDeclaration: 'function (arg) { return (' + fn.toString() + ')(this, arg); }',
+    functionDeclaration: 'function (arg) { return (' + evaluationResult + ')((' + fn.toString() + ')(this, arg)); }',
     arguments: [{ value: arg }], awaitPromise: true, returnByValue: true, userGesture: true,
   });
   if (exceptionDetails) throw thrown(exceptionDetails);
   return decode(result);
+}
+
+export class ElementHandle {
+  #page;
+  #objectId;
+
+  constructor(page, objectId) {
+    this.#page = page;
+    this.#objectId = objectId;
+  }
+
+  evaluate(fn, arg) {
+    if (!this.#objectId) return Promise.reject(new Error('ElementHandle is disposed'));
+    return callElement(this.#page, this.#objectId, fn, arg);
+  }
+
+  async dispose() {
+    if (!this.#objectId) return;
+    const objectId = this.#objectId;
+    this.#objectId = undefined;
+    await this.#page.release(objectId);
+  }
+}
+
+async function insertStyleTag({ url, content }) {
+  const element = document.createElement(url === undefined ? 'style' : 'link');
+  if (url === undefined) {
+    element.type = 'text/css';
+    element.textContent = content;
+  } else {
+    element.rel = 'stylesheet';
+    element.href = url;
+  }
+  const loaded = new Promise((resolve, reject) => {
+    element.addEventListener('load', resolve, { once: true });
+    element.addEventListener('error', () => reject(new Error(
+      url === undefined ? 'Failed to load inline stylesheet' : 'Failed to load stylesheet: ' + url,
+    )), { once: true });
+  });
+  document.head.appendChild(element);
+  await loaded;
+  return element;
 }
 
 async function setFiles(page, files, getElement) {
@@ -992,9 +1158,10 @@ async function setFiles(page, files, getElement) {
       return { name: item.name, mimeType: item.mimeType, base64: item.buffer.toString('base64') };
     });
   }
-  const objectId = await getElement({ hasFiles: items.length > 0, multiple: items.length > 1, directory });
+  const target = await getElement({ hasFiles: items.length > 0, multiple: items.length > 1, directory });
+  const { objectId, sessionId } = typeof target === 'string' ? { objectId: target, sessionId: undefined } : target;
   try {
-    if (paths) await page.send('DOM.setFileInputFiles', { files: paths, objectId });
+    if (paths) await page.sendTo(sessionId, 'DOM.setFileInputFiles', { files: paths, objectId });
     else await callElement(page, objectId, (input, payloads) => {
       const transfer = new DataTransfer();
       for (const { name, mimeType, base64 } of payloads) {
@@ -1004,9 +1171,9 @@ async function setFiles(page, files, getElement) {
       input.files = transfer.files;
       input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
       input.dispatchEvent(new Event('change', { bubbles: true }));
-    }, payloads);
+    }, payloads, sessionId);
   } finally {
-    await page.release(objectId);
+    await page.release(objectId, sessionId);
   }
 }
 
@@ -1080,6 +1247,8 @@ export class DownloadStore {
 }
 
 export class Page extends DirectPage {
+  get request() { return this.context().request; }
+
   #clock;
   #closeContext;
   #inspector;
@@ -1091,6 +1260,8 @@ export class Page extends DirectPage {
   #isoInstalled = false;
   #isoContextId;
   #isoCreating;
+  #frameContexts = new Map();
+  #childRuntimeEnabled = new Set();
   #network;
   #requests = new Map();
   #networkLoader;
@@ -1109,16 +1280,23 @@ export class Page extends DirectPage {
     this.on('protocol', (method, params) => {
       if (method === 'Runtime.executionContextCreated') {
         const ctx = params?.context;
+        if (ctx?.auxData?.isDefault && ctx.auxData.frameId) {
+          this.#frameContexts.set(ctx.auxData.frameId, ctx.id);
+        }
         if (ctx?.name === this.#isoWorld && ctx.auxData?.isDefault === false
             && ctx.auxData?.frameId === this.sessionInfo().frameId) {
           this.#isoContextId = ctx.id;
         }
       } else if (method === 'Runtime.executionContextDestroyed') {
+        for (const [frameId, id] of this.#frameContexts) {
+          if (id === params?.executionContextId) this.#frameContexts.delete(frameId);
+        }
         if (params?.executionContextId === this.#isoContextId) {
           this.#isoContextId = undefined;
           this.#isoCreating = undefined;
         }
       } else if (method === 'Runtime.executionContextsCleared') {
+        this.#frameContexts.clear();
         const inspector = this.#inspector;
         this.#inspector = undefined;
         this.#isoContextId = undefined;
@@ -1148,6 +1326,7 @@ export class Page extends DirectPage {
           this.#requests.set(requestId, { frameId, loaderId });
         }
       } else if (method === 'Page.frameDetached') {
+        this.#frameContexts.delete(params.frameId);
         let removed = false;
         for (const [id, request] of this.#requests) {
           if (request.frameId === params.frameId) removed = this.#requests.delete(id) || removed;
@@ -1419,9 +1598,9 @@ export class Page extends DirectPage {
   }
 
   async evaluate(expression, arg) {
-    if (typeof expression === 'function') expression = '0, ' + scriptSource(expression, arg);
+    expression = typeof expression === 'function' ? scriptSource(expression, arg) : '(0, eval)(' + JSON.stringify(expression) + ')';
     const { result, exceptionDetails } = await this.send('Runtime.evaluate', {
-      expression, awaitPromise: true, returnByValue: true, userGesture: true,
+      expression: '(' + evaluationResult + ')(' + expression + ')', awaitPromise: true, returnByValue: true, userGesture: true,
     });
     if (exceptionDetails) throw thrown(exceptionDetails);
     return decode(result);
@@ -1456,8 +1635,45 @@ export class Page extends DirectPage {
     return this.#isoCreating;
   }
 
+  get isoWorld() { return this.#isoWorld; }
+
+  async getFrameDefaultContextId(sessionId, frameId) {
+    if (sessionId === undefined) return this.#frameContexts.get(frameId);
+    const key = sessionId + ':' + frameId;
+    if (this.#frameContexts.has(key)) return this.#frameContexts.get(key);
+    if (!this.#childRuntimeEnabled.has(sessionId)) {
+      this.#childRuntimeEnabled.add(sessionId);
+      const onEvent = message => {
+        if (message.sessionId !== sessionId) return;
+        const { method, params } = message;
+        if (method === 'Runtime.executionContextCreated') {
+          const ctx = params?.context;
+          if (ctx?.auxData?.isDefault && ctx.auxData.frameId) {
+            this.#frameContexts.set(sessionId + ':' + ctx.auxData.frameId, ctx.id);
+          }
+        } else if (method === 'Runtime.executionContextDestroyed') {
+          for (const [k, id] of this.#frameContexts) {
+            if (k.startsWith(sessionId + ':') && id === params?.executionContextId) this.#frameContexts.delete(k);
+          }
+        } else if (method === 'Runtime.executionContextsCleared') {
+          for (const k of [...this.#frameContexts.keys()]) {
+            if (k.startsWith(sessionId + ':')) this.#frameContexts.delete(k);
+          }
+        }
+      };
+      this.client.on('event', onEvent);
+      this.closedSignal.addEventListener('abort', () => this.client.off('event', onEvent), { once: true });
+      try { await this.sendTo(sessionId, 'Runtime.enable', {}); }
+      catch { return undefined; }
+    }
+    return this.#frameContexts.get(key);
+  }
+
   async inspect(args, { returnByValue = true, userGesture = true } = {}) {
     const payload = this.#motionPromise ? { ...args, motionEv: this.#motionEv } : args;
+    if (hasFrameSelector(args.selectors)) {
+      return inspectAcrossFrames(this, payload, { returnByValue, userGesture }, { inspectSource, decode, thrown });
+    }
     if (returnByValue && this.#isoInstalled && this.#isChromium() && this.url() !== 'about:blank') {
       const expr = 'globalThis.__bwInspect ? globalThis.__bwInspect(' + JSON.stringify(payload) + ') : { __needIso: true }';
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -1602,6 +1818,18 @@ export class Page extends DirectPage {
     return identifier;
   }
 
+  addStyleTag({ url, path, content } = {}) {
+    return this.trackStep('page.addStyleTag()', async () => {
+      if (path) content = await readFile(path, 'utf8') + '/*# sourceURL=' + path.replace(/\n/g, '') + '*/';
+      if (!url && !content) throw new Error('Provide an object with a `url`, `path` or `content` property');
+      const { result, exceptionDetails } = await this.send('Runtime.evaluate', {
+        expression: scriptSource(insertStyleTag, { url, content }), awaitPromise: true, userGesture: true,
+      });
+      if (exceptionDetails) throw thrown(exceptionDetails);
+      return new ElementHandle(this, result.objectId);
+    });
+  }
+
   waitForFunction(fn, arg, { timeout = this.options.timeout } = {}) {
     return this.trackStep('page.waitForFunction()', async () => (await poll(async () => {
       try {
@@ -1659,6 +1887,34 @@ export class Page extends DirectPage {
     });
   }
 
+  async waitForURL(url, { timeout = this.options.timeout, waitUntil = 'load' } = {}) {
+    let matches;
+    if (typeof url === 'string') {
+      const current = this.url();
+      const base = url.startsWith('#') && URL.canParse(url, current) ? current : this.options.baseURL ?? current;
+      const expected = new URL(url, base).href;
+      matches = href => href === expected;
+    } else if (url instanceof RegExp) {
+      const pattern = new RegExp(url);
+      matches = href => {
+        pattern.lastIndex = 0;
+        return pattern.test(href);
+      };
+    } else if (typeof url === 'function') {
+      matches = href => url(new URL(href));
+    } else {
+      throw new TypeError('Expected a URL string, RegExp or predicate');
+    }
+    const ms = operationTimeout(timeout);
+    const started = performance.now();
+    if (!matches(this.url())) {
+      await this.waitForEvent('framenavigated', { predicate: frame => matches(frame.url()), timeout: ms });
+    }
+    if (waitUntil !== 'commit') {
+      await this.waitForLoadState(waitUntil, { timeout: ms ? Math.max(1, Math.floor(ms - (performance.now() - started))) : 0 });
+    }
+  }
+
   async #navigationResponse(navigate) {
     await this.#ensureNetwork();
     const responses = new Map();
@@ -1710,6 +1966,7 @@ export class Page extends DirectPage {
   }
 
   locator(css, options) { return new Locator(this).locator(css, options); }
+  frameLocator(selector) { return new Locator(this).frameLocator(selector); }
   getByRole(role, options) { return new Locator(this).getByRole(role, options); }
   getByLabel(text, options) { return new Locator(this).getByLabel(text, options); }
   getByText(text, options) { return new Locator(this).getByText(text, options); }
@@ -1756,6 +2013,8 @@ export class Locator {
   }
   filter({ hasText } = {}) { return hasText === undefined ? this : this.#add('filter', textQuery(hasText)); }
   locator(css, options) { return this.#add('css', css).filter(options); }
+  frameLocator(selector) { return this.#add('css', selector).contentFrame(); }
+  contentFrame() { return new FrameLocator(this.page, this.selectors); }
   getByRole(role, { name, exact, includeHidden } = {}) {
     return this.#add('role', role, { name: name === undefined ? undefined : textQuery(name, exact), includeHidden });
   }
@@ -1866,14 +2125,15 @@ export class Locator {
       this.#unique({ count: result.value });
       return;
     }
+    const { objectId, sessionId } = result;
     try {
-      const { node } = await this.page.send('DOM.describeNode', { objectId: result.objectId });
-      const { nodes } = await this.page.send('Accessibility.queryAXTree', { backendNodeId: node.backendNodeId });
+      const { node } = await this.page.sendTo(sessionId, 'DOM.describeNode', { objectId });
+      const { nodes } = await this.page.sendTo(sessionId, 'Accessibility.queryAXTree', { backendNodeId: node.backendNodeId });
       const hrefs = new Map();
       await Promise.all(nodes.map(async ({ ignored, role, backendDOMNodeId }) => {
         if (ignored || role?.value !== 'link' || backendDOMNodeId === undefined) return;
         const link = backendDOMNodeId === node.backendNodeId ? node
-          : (await this.page.send('DOM.describeNode', { backendNodeId: backendDOMNodeId })).node;
+          : (await this.page.sendTo(sessionId, 'DOM.describeNode', { backendNodeId: backendDOMNodeId })).node;
         const attributes = link.attributes ?? [];
         for (let i = 0; i < attributes.length; i += 2) {
           if (attributes[i] === 'href') hrefs.set(backendDOMNodeId, attributes[i + 1]);
@@ -1881,7 +2141,7 @@ export class Locator {
       }));
       return { nodes, root: node.backendNodeId, hrefs };
     } finally {
-      await this.page.release(result.objectId);
+      await this.page.release(objectId, sessionId);
     }
   }
   hover(options) { return this.#step('hover', step => this.#click('hover', undefined, options, step)); }
@@ -1892,9 +2152,9 @@ export class Locator {
 
   scrollIntoViewIfNeeded({ timeout = this.page.options.timeout } = {}) {
     return this.#step('scrollIntoViewIfNeeded', async step => {
-      const objectId = await this.#element('element', undefined, timeout, step);
-      try { await this.page.send('DOM.scrollIntoViewIfNeeded', { objectId }); }
-      finally { await this.page.release(objectId); }
+      const { objectId, sessionId } = await this.#element('element', undefined, timeout, step);
+      try { await this.page.sendTo(sessionId, 'DOM.scrollIntoViewIfNeeded', { objectId }); }
+      finally { await this.page.release(objectId, sessionId); }
     });
   }
 
@@ -1903,7 +2163,7 @@ export class Locator {
       const result = await this.page.inspect({ selectors: this.selectors, operation, value }, {
         returnByValue: false, userGesture: false,
       });
-      if (result.objectId) return result.objectId;
+      if (result.objectId) return { objectId: result.objectId, sessionId: result.sessionId };
       this.#unique({ count: result.value });
       step.reason = 'element not found';
     }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + step.reason, this.page.signal);
@@ -1911,20 +2171,20 @@ export class Locator {
 
   evaluate(fn, arg, { timeout = this.page.options.timeout } = {}) {
     return this.#step('evaluate', async step => {
-      const objectId = await this.#element('element', undefined, timeout, step);
+      const { objectId, sessionId } = await this.#element('element', undefined, timeout, step);
       try {
-        return await callElement(this.page, objectId, fn, arg);
+        return await callElement(this.page, objectId, fn, arg, sessionId);
       } finally {
-        await this.page.release(objectId);
+        await this.page.release(objectId, sessionId);
       }
     });
   }
 
   evaluateAll(fn, arg) {
     return this.#step('evaluateAll', async () => {
-      const { objectId } = await this.page.inspect({ selectors: this.selectors, operation: 'elements' }, { returnByValue: false });
-      try { return await callElement(this.page, objectId, fn, arg); }
-      finally { await this.page.release(objectId); }
+      const { objectId, sessionId } = await this.page.inspect({ selectors: this.selectors, operation: 'elements' }, { returnByValue: false });
+      try { return await callElement(this.page, objectId, fn, arg, sessionId); }
+      finally { await this.page.release(objectId, sessionId); }
     });
   }
 
@@ -2014,6 +2274,7 @@ export class Locator {
   }
   textContent(options) { return this.#read('textContent', 'text', undefined, options); }
   innerText(options) { return this.#read('innerText', 'innerText', undefined, options); }
+  innerHTML(options) { return this.#read('innerHTML', 'innerHTML', undefined, options); }
   async inputValue(options) {
     const value = await this.#read('inputValue', 'value', undefined, options);
     if (value === undefined) throw new Error('Locator does not point to an input, textarea, or select');
@@ -2037,6 +2298,26 @@ export class Locator {
   }
 }
 
+export class FrameLocator {
+  constructor(page, hostSelectors) {
+    this.page = page;
+    this.hostSelectors = hostSelectors;
+  }
+
+  first() { return this.nth(0); }
+  last() { return this.nth(-1); }
+  nth(index) { return this.owner().nth(index).contentFrame(); }
+  owner() { return new Locator(this.page, this.hostSelectors); }
+  #inside() { return new Locator(this.page, [...this.hostSelectors, { kind: 'frame' }]); }
+  frameLocator(selector) { return this.#inside().frameLocator(selector); }
+  locator(css, options) { return this.#inside().locator(css, options); }
+  getByRole(role, options) { return this.#inside().getByRole(role, options); }
+  getByLabel(text, options) { return this.#inside().getByLabel(text, options); }
+  getByText(text, options) { return this.#inside().getByText(text, options); }
+  getByPlaceholder(text, options) { return this.#inside().getByPlaceholder(text, options); }
+  getByTestId(id) { return this.#inside().getByTestId(id); }
+}
+
 const sync = {
   toBe: Object.is,
   toEqual: (actual, expected) => equals(actual, expected),
@@ -2055,6 +2336,11 @@ const sync = {
   toBeGreaterThanOrEqual: (actual, expected) => numeric(actual) >= numeric(expected),
   toBeLessThan: (actual, expected) => numeric(actual) < numeric(expected),
   toBeLessThanOrEqual: (actual, expected) => numeric(actual) <= numeric(expected),
+  toBeCloseTo: (actual, expected, numDigits = 2) => {
+    if (typeof actual !== 'number' || typeof expected !== 'number') throw new TypeError('toBeCloseTo expects numbers');
+    if (actual === expected && !Number.isFinite(actual)) return true;
+    return Math.abs(actual - expected) < 10 ** -numDigits / 2;
+  },
   toThrow: (actual, expected) => {
     if (typeof actual !== 'function') throw new TypeError('toThrow expects a function');
     try { actual(); }
@@ -2070,6 +2356,8 @@ const sync = {
     return false;
   },
   toMatchObject: (actual, expected) => {
+    const asymmetric = matchesAsymmetric(actual, expected);
+    if (asymmetric !== undefined) return asymmetric;
     if (!actual || typeof actual !== 'object' || !expected || typeof expected !== 'object') {
       throw new TypeError('toMatchObject expects objects');
     }
@@ -2085,8 +2373,41 @@ function numeric(value) {
 const enumerableKeys = value => Reflect.ownKeys(value)
   .filter(key => Object.prototype.propertyIsEnumerable.call(value, key));
 
+const isString = value => Object.prototype.toString.call(value) === '[object String]';
+
+class StringContaining {
+  constructor(sample) {
+    if (!isString(sample)) throw new TypeError('stringContaining expects a string');
+    this.sample = sample;
+  }
+
+  asymmetricMatch(value) {
+    return isString(value) && String.prototype.includes.call(value, this.sample);
+  }
+}
+
+class ArrayContaining {
+  constructor(sample) {
+    this.sample = sample;
+  }
+
+  asymmetricMatch(value) {
+    if (!Array.isArray(this.sample)) throw new TypeError('arrayContaining expects an array');
+    return this.sample.length === 0 || Array.isArray(value)
+      && this.sample.every(item => value.some(candidate => equals(candidate, item)));
+  }
+}
+
+function matchesAsymmetric(actual, expected) {
+  const left = typeof actual?.asymmetricMatch === 'function';
+  const right = typeof expected?.asymmetricMatch === 'function';
+  if (left !== right) return right ? expected.asymmetricMatch(actual) : actual.asymmetricMatch(expected);
+}
+
 // As in Playwright, undefined properties, array holes, and object types do not count.
 function equals(actual, expected, comparing = new Map()) {
+  const asymmetric = matchesAsymmetric(actual, expected);
+  if (asymmetric !== undefined) return asymmetric;
   const type = Object.prototype.toString.call(expected);
   if (Object.prototype.toString.call(actual) !== type || !['[object Array]', '[object Object]'].includes(type)) {
     return isDeepStrictEqual(actual, expected);
@@ -2103,6 +2424,8 @@ function equals(actual, expected, comparing = new Map()) {
 }
 
 function matchesObject(actual, expected) {
+  const asymmetric = matchesAsymmetric(actual, expected);
+  if (asymmetric !== undefined) return asymmetric;
   if (Array.isArray(expected)) {
     return Array.isArray(actual) && actual.length === expected.length
       && expected.every((item, index) => matchesObject(actual[index], item));
@@ -2137,10 +2460,13 @@ export function expect(actual, negated = false, signal) {
   const message = (name, expected) => 'Expected ' + (locator ? 'locator' : page ? 'page' : format(actual))
     + ' ' + (negated ? 'not ' : '') + name + (expected === undefined ? '' : ' ' + format(expected));
   function retry(name, expected, timeout, probe) {
+    const scope = page.getScope();
     return page.trackStep('expect(' + (locator ? 'locator' : 'page') + ').' + name + '()', () => poll(async () => {
       const pass = await probe();
       return pass !== undefined && Boolean(pass) !== negated || undefined;
-    }, timeout ?? assertionTimeout(), message(name, expected), page.signal));
+    }, timeout ?? assertionTimeout(), message(name, expected), scope?.signal).catch(error => {
+      if (!scope?.finished) throw error;
+    }));
   }
   const web = (name, probe) => (expected, { timeout } = {}) => retry(name, expected, timeout, () => probe(expected));
   const state = (name, probe) => ({ timeout } = {}) => retry(name, undefined, timeout, probe);
@@ -2151,8 +2477,8 @@ export function expect(actual, negated = false, signal) {
   }
   return {
     get not() { return expect(actual, !negated, signal); },
-    ...Object.fromEntries(Object.entries(sync).map(([name, probe]) => [name, (expected) => {
-      if (Boolean(probe(actual, expected)) === negated) throw new Error(message(name, expected));
+    ...Object.fromEntries(Object.entries(sync).map(([name, probe]) => [name, (...args) => {
+      if (Boolean(probe(actual, ...args)) === negated) throw new Error(message(name, args[0]));
     }])),
     ...(typeof actual === 'function' ? { toPass: options => toPass(actual, negated, signal, options) } : {}),
     ...(locator ? {
@@ -2180,11 +2506,11 @@ export function expect(actual, negated = false, signal) {
         });
       },
       toHaveText: web('toHaveText', async expected => Array.isArray(expected)
-        ? compareTexts(await actual.allTextContents(), expected, false)
-        : read(result => matches(result.text, expected))),
+        ? compareTexts(await actual.inspect('assertion-texts'), expected, false)
+        : read(result => matches(result.text, expected), undefined, 'assertion-text')),
       toContainText: web('toContainText', async expected => Array.isArray(expected)
-        ? compareTexts(await actual.allTextContents(), expected, true)
-        : read(result => matches(result.text, expected, true))),
+        ? compareTexts(await actual.inspect('assertion-texts'), expected, true)
+        : read(result => matches(result.text, expected, true), undefined, 'assertion-text')),
       toHaveValue: web('toHaveValue', expected => read(result => result.value === undefined ? undefined : matchesExact(result.value, expected))),
       toHaveCount: web('toHaveCount', async expected => await actual.count() === expected),
       toHaveAttribute: (name, expected, { timeout } = {}) => retry('toHaveAttribute', name, timeout,
@@ -2212,11 +2538,12 @@ function pollValue(probe, options, negated) {
   const { timeout = assertionTimeout(), message } = options;
   return {
     get not() { return pollValue(probe, options, !negated); },
-    ...Object.fromEntries(Object.entries(sync).map(([name, matcher]) => [name, async (expected) => {
+    ...Object.fromEntries(Object.entries(sync).map(([name, matcher]) => [name, async (...args) => {
+      const [expected] = args;
       let actual;
       await poll(async () => {
         actual = await probe();
-        try { return Boolean(matcher(actual, expected)) !== negated || undefined; }
+        try { return Boolean(matcher(actual, ...args)) !== negated || undefined; }
         catch { return undefined; }
       }, timeout, () => (message ? message + ': ' : '') + 'Expected polled ' + format(actual) + ' '
         + (negated ? 'not ' : '') + name + (expected === undefined ? '' : ' ' + format(expected)), undefined, true);
@@ -2225,6 +2552,8 @@ function pollValue(probe, options, negated) {
 }
 
 expect.poll = (probe, options = {}) => pollValue(probe, options, false);
+expect.stringContaining = sample => new StringContaining(sample);
+expect.arrayContaining = sample => new ArrayContaining(sample);
 
 function compareTexts(actual, expected, contains) {
   if (!contains) return actual.length === expected.length && expected.every((text, index) => matches(actual[index], text));

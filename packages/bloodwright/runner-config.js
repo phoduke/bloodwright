@@ -80,6 +80,9 @@ function fileFilter(patterns, fallback) {
 }
 
 export function projectOptions(config, root, selected, specPattern) {
+  const { webServer } = config;
+  const defaultBaseURL = webServer && typeof webServer === 'object' && !Array.isArray(webServer)
+    && webServer.port && !webServer.url ? `http://localhost:${webServer.port}` : undefined;
   const projects = (config.projects ?? [{}]).filter(project => !selected?.length || selected.some(name => {
     if (!project.name) return false;
     return globPattern(name.toLowerCase()).test(project.name.toLowerCase());
@@ -88,9 +91,11 @@ export function projectOptions(config, root, selected, specPattern) {
   return projects.map(project => {
     const match = fileFilter(project.testMatch ?? config.testMatch, file => specPattern.test(file));
     const ignore = fileFilter(project.testIgnore ?? config.testIgnore, () => false);
+    const use = { ...config.use, ...project.use };
+    if (defaultBaseURL !== undefined && !Object.hasOwn(use, 'baseURL')) use.baseURL = defaultBaseURL;
     return {
       ...config, ...project, testDir: resolve(root, project.testDir ?? config.testDir ?? '.'),
-      use: { ...config.use, ...project.use },
+      use,
       matchesFile: file => match(file) && !ignore(file),
     };
   });
@@ -174,7 +179,7 @@ export async function startWebServers(servers, root, shutdown) {
       while (!deadline.aborted) {
         if (error) throw error;
         if (await probe()) break;
-        if (!deadline.aborted) await Promise.race([exited, delay(100)]);
+        if (!deadline.aborted) await Promise.race([exited, delay(25)]);
       }
       shutdown.signal.throwIfAborted();
       if (deadline.aborted) throw new Error('Timed out waiting for webServer: ' + (url ?? port));
