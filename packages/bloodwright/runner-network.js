@@ -159,6 +159,7 @@ export class PageNetwork {
   }
 
   requests() { return [...this.#history]; }
+  request(requestId) { return this.#requests.get(requestId); }
 
   #response(request, payload, sessionId, requestId) {
     const response = new Response(request, payload, async () => {

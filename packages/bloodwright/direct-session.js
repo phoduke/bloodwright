@@ -150,6 +150,7 @@ export class DirectPage extends EventEmitter {
   #session;
   #sessionIdValue;
   #childSessions = new Map();
+  #workerSessions = new Set();
   #colorScheme;
   #frame = this.createMainFrame();
   #frameId;
@@ -172,17 +173,37 @@ export class DirectPage extends EventEmitter {
     };
   }
 
+  mainFrameNavigated(frame) { this.emit('framenavigated', frame); }
+
+  handlesDialogs() { return this.listenerCount('dialog') > 0; }
+
+  /** The child targets to attach to. */
+  targetFilter() { return [{ type: 'iframe' }]; }
+
+  /** Called for a worker, which is paused before its script runs. */
+  workerAttached() {}
+  workerDetached() {}
+
   /** Emulation that a frame in another process needs before it runs. */
   frameCommands() { return []; }
 
   async #autoAttach(sessionId) {
     try {
       await this.client.send('Target.setAutoAttach', {
-        autoAttach: true, waitForDebuggerOnStart: this.frameCommands().length > 0, flatten: true, filter: [{ type: 'iframe' }],
+        autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: this.targetFilter(),
       }, sessionId);
     } catch (error) {
       if (error.code !== -32601) throw error;
     }
+  }
+
+  #attachWorker({ sessionId, targetInfo }) {
+    this.#workerSessions.add(sessionId);
+    this.workerAttached(sessionId, targetInfo);
+  }
+
+  #detachWorker(sessionId) {
+    if (this.#workerSessions.delete(sessionId)) this.workerDetached(sessionId);
   }
 
   #detachChild(sessionId) {
@@ -198,8 +219,15 @@ export class DirectPage extends EventEmitter {
   #bindEvents(sessionId) {
     const onEvent = message => {
       const parentSessionId = message.sessionId;
-      if (parentSessionId !== sessionId && !this.#childSessions.has(parentSessionId)) return;
       const { method, params } = message;
+      if (this.#workerSessions.has(parentSessionId)) {
+        if (method === 'Target.attachedToTarget') this.#attachWorker(params);
+        else if (method === 'Target.detachedFromTarget') this.#detachWorker(params.sessionId);
+        else this.emit('workerprotocol', method, params, parentSessionId);
+        return;
+      }
+      if (parentSessionId !== sessionId && !this.#childSessions.has(parentSessionId)) return;
+      if (method === 'Target.attachedToTarget' && params.targetInfo.type === 'worker') this.#attachWorker(params);
       if (method === 'Target.attachedToTarget' && params.targetInfo.type === 'iframe') {
         const { sessionId: childId, targetInfo: { targetId, url } } = params;
         this.#sawSubframe = true;
@@ -216,12 +244,15 @@ export class DirectPage extends EventEmitter {
           sessionId: childId, targetId, frameId: targetId, url, parentSessionId, ready,
         });
       }
-      if (method === 'Target.detachedFromTarget') this.#detachChild(params.sessionId);
+      if (method === 'Target.detachedFromTarget') {
+        this.#detachWorker(params.sessionId);
+        this.#detachChild(params.sessionId);
+      }
       if (parentSessionId !== sessionId) {
-        this.emit('frameprotocol', method, params);
+        this.emit('frameprotocol', method, params, parentSessionId);
         return;
       }
-      if (method === 'Page.javascriptDialogOpening' && params.hasBrowserHandler !== false && !this.listenerCount('dialog')) {
+      if (method === 'Page.javascriptDialogOpening' && params.hasBrowserHandler !== false && !this.handlesDialogs()) {
         void this.client.send('Page.handleJavaScriptDialog', { accept: false }, sessionId).catch(() => {});
       }
       if (method === 'Page.frameNavigated') {
@@ -236,12 +267,12 @@ export class DirectPage extends EventEmitter {
         } else {
           this.#frameId = params.frame.id;
           this.#url = params.frame.url + (params.frame.urlFragment ?? '');
-          this.emit('framenavigated', this.#frame);
+          this.mainFrameNavigated(this.#frame);
         }
       }
       if (method === 'Page.navigatedWithinDocument' && params.frameId === this.#frameId) {
         this.#url = params.url;
-        this.emit('framenavigated', this.#frame);
+        this.mainFrameNavigated(this.#frame);
       }
       this.emit('protocol', method, params);
     };
@@ -271,7 +302,7 @@ export class DirectPage extends EventEmitter {
       ['Page.setLifecycleEventsEnabled', { enabled: true }, sessionId],
       ['Page.getFrameTree', {}, sessionId],
       ['Target.setAutoAttach', {
-        autoAttach: true, waitForDebuggerOnStart: this.frameCommands().length > 0, flatten: true, filter: [{ type: 'iframe' }],
+        autoAttach: true, waitForDebuggerOnStart: true, flatten: true, filter: this.targetFilter(),
       }, sessionId],
       ...commands.map(([method, params]) => [method, params, sessionId]),
     ];
