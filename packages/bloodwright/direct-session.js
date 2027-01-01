@@ -151,7 +151,7 @@ export class DirectPage extends EventEmitter {
   #sessionIdValue;
   #childSessions = new Map();
   #colorScheme;
-  #frame = { url: () => this.url() };
+  #frame = this.createMainFrame();
   #frameId;
   #url = 'about:blank';
   #visitedOrigins = new Set();
@@ -192,6 +192,9 @@ export class DirectPage extends EventEmitter {
     }
   }
 
+  /** Called for a frame in another process. Subclasses can prepare its session. */
+  async frameAttached() {}
+
   #bindEvents(sessionId) {
     const onEvent = message => {
       const parentSessionId = message.sessionId;
@@ -203,6 +206,7 @@ export class DirectPage extends EventEmitter {
         const commands = this.frameCommands();
         const ready = Promise.allSettled([
           this.#autoAttach(childId),
+          this.frameAttached(childId, targetId),
           ...(this.#colorScheme === undefined ? [] : [this.#setColorScheme(childId, this.#colorScheme)]),
           ...commands.map(([method, params]) => this.client.send(method, params, childId)),
           // The frame waits, so that its first script already sees the emulation.
@@ -213,7 +217,10 @@ export class DirectPage extends EventEmitter {
         });
       }
       if (method === 'Target.detachedFromTarget') this.#detachChild(params.sessionId);
-      if (parentSessionId !== sessionId) return;
+      if (parentSessionId !== sessionId) {
+        this.emit('frameprotocol', method, params);
+        return;
+      }
       if (method === 'Page.javascriptDialogOpening' && params.hasBrowserHandler !== false && !this.listenerCount('dialog')) {
         void this.client.send('Page.handleJavaScriptDialog', { accept: false }, sessionId).catch(() => {});
       }
@@ -328,6 +335,7 @@ export class DirectPage extends EventEmitter {
     return this.client.send(method, params, sessionId, onDispatch);
   }
 
+  createMainFrame() { return { url: () => this.url() }; }
   mainFrame() { return this.#frame; }
   isClosed() { return this.#lifetime.signal.aborted; }
   get closedSignal() { return this.#lifetime.signal; }

@@ -211,6 +211,10 @@ export class Page implements Finders {
   title(): Promise<string>;
   url(): string;
   content(): Promise<string>;
+  mainFrame(): Frame;
+  frames(): Frame[];
+  evaluateHandle<Result extends Node | null>(fn: () => Result | Promise<Result>): Promise<ElementHandle<NonNullable<Result>>>;
+  evaluateHandle<Result extends Node | null, Arg>(fn: (arg: Arg) => Result | Promise<Result>, arg: Arg): Promise<ElementHandle<NonNullable<Result>>>;
   addStyleTag(options: { url?: string; path?: string; content?: string }): Promise<ElementHandle<HTMLLinkElement | HTMLStyleElement>>;
   evaluate<Result = unknown>(expression: string): Promise<Result>;
   evaluate<Result>(fn: () => Result): Promise<Awaited<Result>>;
@@ -218,8 +222,24 @@ export class Page implements Finders {
   close(): Promise<void>;
 }
 
+export class Frame {
+  private constructor();
+  page(): Page;
+  parentFrame(): Frame | null;
+  childFrames(): Frame[];
+  url(): string;
+  name(): string;
+  isDetached(): boolean;
+  evaluate: Page['evaluate'];
+  /** Supports functions that return a DOM node. */
+  evaluateHandle: Page['evaluateHandle'];
+}
+
 export class ElementHandle<Element = any> {
   private constructor();
+  asElement(): this;
+  /** The frame inside an iframe element, or null for another element. */
+  contentFrame(): Promise<Frame | null>;
   evaluate<Result>(fn: (element: Element) => Result): Promise<Awaited<Result>>;
   evaluate<Result, Arg>(fn: (element: Element, arg: Arg) => Result, arg: Arg): Promise<Awaited<Result>>;
   dispose(): Promise<void>;
@@ -331,6 +351,7 @@ interface LocatorAssertions extends Assertions {
   toBeEnabled(options?: Timed): Promise<void>;
   toBeEditable(options?: Timed & { editable?: boolean }): Promise<void>;
   toBeFocused(options?: Timed): Promise<void>;
+  toBeInViewport(options?: Timed & { ratio?: number }): Promise<void>;
   toHaveCSS(name: string, value: Text, options?: Timed): Promise<void>;
 }
 interface PageAssertions extends Assertions {

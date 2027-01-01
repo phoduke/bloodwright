@@ -16,7 +16,7 @@ import { APIRequestContext, createRequestContext, request } from './runner-reque
 import { applyStorageState, saveStorageState } from './runner-storage.js';
 import { assertions, loadConfig, projectOptions, startWebServers, workerCount } from './runner-config.js';
 
-export { ElementHandle, FrameLocator, Locator, Page } from './runner-page.js';
+export { ElementHandle, Frame, FrameLocator, Locator, Page } from './runner-page.js';
 export { defineConfig } from './runner-config.js';
 export { devices } from './runner-devices.js';
 export { request };

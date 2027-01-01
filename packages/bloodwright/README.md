@@ -148,11 +148,12 @@ With multiple workers and a config file, tests in each spec stay together unless
 The supported subset includes:
 
 - Page: `emulateMedia` (`colorScheme`, `reducedMotion`, `media`), `viewportSize`, `setViewportSize`, `addInitScript`, `waitForFunction`, `mouse`, and `keyboard.press`, `down`, `up`, `type`, and `insertText`.
+- Frames: `page.mainFrame()`, `page.frames()`, `frame.evaluate()`, and `frame.evaluateHandle()` for functions that return a DOM node, whose handle has `contentFrame()`. This is enough for `@axe-core/playwright`.
 - Routing: `page.route()` and `context.route()` accept globs, regexes, or URL predicates. Handlers can `fulfill()`, `continue()`, `abort()`, or `fallback()`. Remove them with `unroute()` or `unrouteAll()`.
 - Storage state: `context.storageState({ path })` captures cookies and local storage from open pages. Restore state from an object or file with `browser.newContext({ storageState })`, `test.use({ storageState })`, or config `use.storageState`. IndexedDB and session storage are not included.
 - Clock: `page.clock.install`, `fastForward`, `runFor`, `pauseAt`, `resume`, `setFixedTime`, and `setSystemTime`. The fake clock persists across page navigations.
 - Locator: `hover`, `focus`, `evaluate`, `boundingBox`, `pressSequentially`, `all`, and `setInputFiles`, alongside the actions and queries declared in the package types.
-- Matchers: `toBeNull`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`, `toMatchObject`, `toBeAttached`, `toBeFocused`, `toHaveCSS`, `expect(callback).toPass`, and `expect.poll`, among others.
+- Matchers: `toBeNull`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`, `toMatchObject`, `toBeAttached`, `toBeFocused`, `toBeInViewport`, `toHaveCSS`, `expect(callback).toPass`, and `expect.poll`, among others.
 - TypeScript: `enum` and `const enum` declarations work in specs and imported TypeScript modules without extra Node flags.
 
 `page.viewportSize()` synchronously returns the configured `{ width, height }` (1280 × 720 by default). With `test.use({ viewport: null })` it returns `null` until you call `page.setViewportSize()`. It takes no arguments and does not measure the browser window.
