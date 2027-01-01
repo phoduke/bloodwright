@@ -28,7 +28,8 @@ function sparseArray(properties) {
 function argumentText(object) {
   if (object.type === 'undefined') return 'undefined';
   if ('value' in object) return String(object.value);
-  if (object.unserializableValue) return String(object.unserializableValue);
+  // Playwright prints -0 as 0, and a BigInt as undefined.
+  if (object.unserializableValue) return /n$/.test(object.unserializableValue) ? 'undefined' : String(Number(object.unserializableValue));
   if (object.description === 'Object' && object.preview) {
     return '{' + object.preview.properties.map(({ name, value }) => `${name}: ${value}`).join(', ') + '}';
   }

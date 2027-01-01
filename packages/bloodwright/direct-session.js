@@ -220,6 +220,7 @@ export class DirectPage extends EventEmitter {
     const onEvent = message => {
       const parentSessionId = message.sessionId;
       const { method, params } = message;
+      if (!parentSessionId && method === 'Target.detachedFromTarget' && params.sessionId === sessionId) return this.dispose();
       if (this.#workerSessions.has(parentSessionId)) {
         if (method === 'Target.attachedToTarget') this.#attachWorker(params);
         else if (method === 'Target.detachedFromTarget') this.#detachWorker(params.sessionId);
@@ -368,7 +369,7 @@ export class DirectPage extends EventEmitter {
 
   async sendTo(sessionId, method, params, onDispatch) {
     if (sessionId === undefined) return this.send(method, params, onDispatch);
-    if (!this.#childSessions.has(sessionId)) throw new Error('Ref frame is no longer attached; take a snapshot first');
+    if (!this.#childSessions.has(sessionId) && !this.#workerSessions.has(sessionId)) throw new Error('Ref frame is no longer attached; take a snapshot first');
     return this.client.send(method, params, sessionId, onDispatch);
   }
 

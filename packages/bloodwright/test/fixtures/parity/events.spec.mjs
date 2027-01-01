@@ -47,7 +47,7 @@ test('console messages have text, arguments and a location', async ({ page, cont
   await page.evaluate(() => console.warn('q', { a: 1 }, [1, , 3], null, undefined, NaN, -0, 5n));
   const message = await waiting;
   expect(await onContext === message).toBe(true);
-  expect([message.type(), message.text()]).toEqual(['warning', 'q {a: 1} [1, empty, 3] null undefined NaN -0 5n']);
+  expect([message.type(), message.text()]).toEqual(['warning', 'q {a: 1} [1, empty, 3] null undefined NaN 0 undefined']);
   expect(await message.args()[1].jsonValue()).toEqual({ a: 1 });
   expect(typeof message.location().lineNumber).toBe('number');
   expect(message.timestamp()).toBeGreaterThan(1e12);
