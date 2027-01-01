@@ -423,6 +423,7 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
       }
       return;
     }
+    // The rules for TH and TD are those of Playwright 1.66.1 (roleUtils).
     if (el.tagName === 'TH') {
       const scope = el.getAttribute('scope');
       if (scope === 'col' || scope === 'colgroup') return 'columnheader';
