@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -1224,6 +1224,72 @@ test('browser.newPage uses context options and owns an independent context', liv
   `);
   const { stdout } = await run(path, '--executable-path', executablePath);
   assert.match(stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('frames evaluate in their own documents, also across sites', live, async t => {
+  const server = createServer((request, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end({
+      '/outer': '<title>Outer</title><iframe name="same" src="/inner"></iframe><iframe id="other" src="http://localhost:'
+        + server.address().port + '/inner"></iframe><p>Text</p>',
+      '/inner': '<title>Inner</title><iframe srcdoc="<title>Nested</title>"></iframe>',
+    }[request.url] ?? '');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    const url = 'http://127.0.0.1:${server.address().port}/outer';
+    const title = suffix => document.title + (suffix ?? '');
+    test('frames', async ({ page }) => {
+      const main = page.mainFrame();
+      await page.goto(url);
+      assert.equal(page.mainFrame(), main);
+      assert.equal(main.url(), url);
+      assert.equal(main.parentFrame(), null);
+      assert.equal(await main.evaluate(title, '!'), 'Outer!');
+
+      const same = page.frames().find(frame => frame.name() === 'same');
+      assert.equal(same.parentFrame(), main);
+      assert.match(same.url(), /inner$/);
+      assert.equal(await same.evaluate(title), 'Inner');
+      assert.equal(await same.evaluate('document.title'), 'Inner');
+      await assert.rejects(same.evaluate(() => { throw new Error('inside'); }), /inside/);
+
+      for (const selector of ['[name=same]', '#other']) {
+        const handle = await main.evaluateHandle(selector => document.querySelector(selector), selector);
+        const frame = await handle.asElement().contentFrame();
+        assert.ok(page.frames().includes(frame));
+        assert.equal(await frame.evaluate(title), 'Inner');
+        assert.match(frame.url(), selector === '#other' ? /localhost.*inner$/ : /127.*inner$/);
+        const nested = await (await frame.evaluateHandle(() => document.querySelector('iframe'))).asElement().contentFrame();
+        assert.equal(nested.parentFrame(), frame);
+        assert.equal(await nested.evaluate(title), 'Nested');
+        assert.ok(page.frames().includes(nested));
+        await frame.evaluate(() => { document.querySelector('iframe').remove(); });
+        await expect.poll(() => nested.isDetached()).toBe(true);
+        assert.ok(!page.frames().includes(nested));
+        await assert.rejects(nested.evaluate(title), /detached/);
+      }
+      const text = await page.evaluateHandle(() => document.querySelector('p'));
+      assert.equal(await text.evaluate(element => element.textContent), 'Text');
+      assert.equal(await text.asElement().contentFrame(), null);
+
+      // A frame stays the same object when a navigation moves it to another process.
+      await main.evaluate(() => { document.querySelector('[name=same]').src = document.querySelector('#other').src; });
+      await expect.poll(() => same.url()).toMatch(/localhost/);
+      assert.equal(await same.evaluate(title), 'Inner');
+      assert.ok(page.frames().includes(same));
+
+      await page.evaluate(() => { document.querySelector('[name=same]').remove(); });
+      await expect.poll(() => same.isDetached()).toBe(true);
+      assert.ok(!page.frames().includes(same));
+      await page.goto('about:blank');
+      assert.deepEqual(page.frames(), [main]);
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
 });
 
 test('runner page, keyboard, mouse, locator, and matcher APIs drive a real browser', live, async (t) => {
