@@ -171,12 +171,13 @@ test('a websocket reports its frames and close', async ({ page, url }) => {
   await page.goto(url + '/a');
   const [socket] = await Promise.all([page.waitForEvent('websocket'), page.evaluate(() => {
     window.socket = new WebSocket('ws://' + location.host + '/ws');
+    window.opened = new Promise(resolve => { window.socket.onopen = resolve; });
   })]);
-  expect((await socket.waitForEvent('framereceived')).payload).toBe('hi');
   expect(socket.isClosed()).toBe(false);
-  const sent = socket.waitForEvent('framesent');
-  await page.evaluate(() => window.socket.send('x'));
+  const sent = socket.waitForEvent('framesent'), received = socket.waitForEvent('framereceived');
+  await page.evaluate(() => window.opened.then(() => window.socket.send('x')));
   expect((await sent).payload).toBe('x');
+  expect((await received).payload).toBe('hi');
   await Promise.all([socket.waitForEvent('close'), page.evaluate(() => window.socket.close())]);
   expect(socket.isClosed()).toBe(true);
 });
@@ -213,7 +214,7 @@ test('a download can be read, saved and deleted', async ({ page, context, url })
   const path = await download.path();
   await download.delete();
   expect(existsSync(path)).toBe(false);
-  expect((await download.saveAs(path + '-copy').catch(error => error)).message).toContain('File already deleted');
+  expect((await download.saveAs(path + '-copy').catch(error => error)).message).toContain('has been closed');
 });
 
 test('a canceled download fails', async ({ page, url }) => {
@@ -239,29 +240,29 @@ test('on() receives downloads and file choosers', async ({ page, url }) => {
   expect(await page.evaluate(() => document.querySelector('input').files.length)).toBe(1);
 });
 
-test('removeAllListeners can wait for running listeners', async ({ page, context }) => {
-  let done = 0, calls = 0;
-  for (const target of [page, context]) {
-    target.on('console', async () => {
-      calls++;
-      await new Promise(resolve => setTimeout(resolve, 100));
-      done++;
-      throw new Error('ignored');
-    });
-  }
-  const logged = page.waitForEvent('console');
-  await page.evaluate(() => console.log(1));
-  await logged;
-  await expect.poll(() => calls).toBe(2);
-  await page.removeAllListeners('console', { behavior: 'wait' });
-  await context.removeAllListeners('console', { behavior: 'wait' });
-  expect(done).toBe(2);
-  await page.evaluate(() => console.log(2));
-  page.removeAllListeners();
-  context.removeAllListeners();
-  await page.setContent('<b>x</b>');
-  expect([await page.locator('b').textContent(), calls]).toEqual(['x', 2]);
-});
+for (const [behavior, finished] of [['wait', 2], ['ignoreErrors', 0]]) {
+  test('removeAllListeners with ' + behavior, async ({ page, context }) => {
+    let done = 0, calls = 0;
+    for (const target of [page, context]) {
+      target.on('console', async () => {
+        calls++;
+        await new Promise(resolve => setTimeout(resolve, 200));
+        done++;
+        if (behavior === 'ignoreErrors') throw new Error('ignored');
+      });
+    }
+    await page.evaluate(() => console.log(1));
+    await expect.poll(() => calls).toBe(2);
+    await Promise.all([page, context].map(target => target.removeAllListeners('console', { behavior })));
+    expect(done).toBe(finished);
+    await page.evaluate(() => console.log(2));
+    page.removeAllListeners();
+    context.removeAllListeners();
+    await page.setContent('<b>x</b>');
+    expect([await page.locator('b').textContent(), calls]).toEqual(['x', 2]);
+    await new Promise(resolve => setTimeout(resolve, 250));
+  });
+}
 
 test('a cross-site frame reports requests and messages', async ({ page, url }) => {
   await page.goto(url + '/a');

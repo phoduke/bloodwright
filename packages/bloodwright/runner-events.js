@@ -72,11 +72,9 @@ export function manageListeners(emitter) {
       if (typeof result?.then !== 'function') continue;
       if (!running.has(event)) running.set(event, new Set());
       const pending = running.get(event);
-      const settled = Promise.resolve(result).then(() => { pending.delete(settled); }, error => {
-        pending.delete(settled);
-        if (!ignored.has(settled)) throw error;
-      });
-      pending.add(settled);
+      const promise = Promise.resolve(result);
+      pending.add(promise);
+      void promise.catch(error => { if (!ignored.has(promise)) throw error; }).finally(() => pending.delete(promise));
     }
     return listeners.length > 0;
   };

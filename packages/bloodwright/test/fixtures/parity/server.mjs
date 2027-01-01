@@ -24,13 +24,15 @@ const routes = {
   },
 };
 
-// Greets with "hi" and answers a close frame.
+// Answers a message with "hi", and a close frame with a close.
 function acceptWebSocket(request, socket) {
   const key = createHash('sha1').update(request.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   socket.on('error', () => {});
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`);
-  socket.write(Buffer.from([0x81, 2, ...Buffer.from('hi')]));
-  socket.on('data', data => { if ((data[0] & 15) === 8) socket.end(Buffer.from([0x88, 0])); });
+  socket.on('data', data => { 
+    if ((data[0] & 15) === 8) socket.end(Buffer.from([0x88, 0]));
+    else socket.write(Buffer.from([0x81, 2, ...Buffer.from('hi')]));
+  });
 }
 
 export const test = base.extend({

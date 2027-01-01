@@ -1369,7 +1369,7 @@ export class DownloadStore {
         return file;
       };
       const readable = async () => {
-        if (deleted) throw new Error('File already deleted. Save before deleting.');
+        if (deleted) throw new Error(closedMessage());
         return path();
       };
       page.announce('download', {
