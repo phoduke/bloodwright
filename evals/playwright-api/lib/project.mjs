@@ -1,3 +1,4 @@
+// @ts-nocheck: the checks that use these helpers are untyped.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -118,7 +119,10 @@ function writeProject(dir, entry, { S, MTLS, certificates, launchOptions }) {
   }
 }
 
-/** Runs one project check. `engine` is { command, launchOptions }. Returns { id, status, error }. */
+/**
+ * Runs one project check. `engine` is { command, browserArguments, launchOptions }.
+ * @returns {Promise<{ id: string, status: 'pass' | 'fail', error?: string }>}
+ */
 export async function runProject(entry, { root, engine, servers, env }) {
   const dir = path.join(root, entry.id.replace(/[^\w.-]+/g, '_'));
   const log = path.join(dir, 'log');

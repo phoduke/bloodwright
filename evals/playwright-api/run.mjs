@@ -143,11 +143,12 @@ async function runChecks(engine, setup, { only, ids }) {
   const results = [];
   const root = mkdtempSync(join(setup.work, 'projects-'));
   const files = readdirSync(join(here, 'checks')).filter((file) => file.endsWith('.spec.mjs'));
-  const probes = ids
+  /** @type {(Filter & { file: string, shard: number })[]} */
+  const jobs = ids
     ? files.map((file) => ({ file, ids, shard: 0 }))
     : files.flatMap((file) => Array.from({ length: shards }, (_, shard) => ({ file, only, shard })));
   const servers = await startServers(/** @type {string} */ (setup.env.CONFORMANCE_CERTIFICATES));
-  await inParallel(probes, async (job) => void results.push(...(await runFile(engine, setup, job))));
+  await inParallel(jobs, async (job) => void results.push(...(await runFile(engine, setup, job))));
   await inParallel(
     projectChecks.filter(({ id }) => (ids ? ids.includes(id) : !only || id.includes(only))),
     async (entry) => void results.push(await runProject(entry, { root, engine, servers, env: setup.env })),

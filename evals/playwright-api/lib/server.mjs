@@ -1,3 +1,4 @@
+// @ts-nocheck: the checks that use these helpers are untyped.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
