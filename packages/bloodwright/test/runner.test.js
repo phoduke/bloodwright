@@ -514,7 +514,7 @@ test('runner TodoMVC locator actions, accessible names and assertions', live, as
       await expect(items).not.toHaveClass(['pending', 'ready']);
       await expect(items.first()).toHaveClass('ready');
       await expect(page.locator('aside')).toHaveClass([]);
-      await assert.rejects(expect(items).toHaveClass('ready'), /Strict locator/);
+      await assert.rejects(expect(items).toHaveClass('ready'), /strict mode violation/);
       await page.evaluate(() => setTimeout(() => { document.querySelector('li').className = 'done'; }, 40));
       await expect(items).toHaveClass([/^done$/, 'pending']);
       const list = page.locator('ul');
