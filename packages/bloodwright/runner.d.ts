@@ -425,11 +425,15 @@ export interface APIRequestContext {
 }
 export const request: { newContext(options?: APIRequestContextOptions): Promise<APIRequestContext> };
 
+export interface Geolocation { latitude: number; longitude: number; accuracy?: number }
 export interface RunnerUseOptions {
   viewport?: { width: number; height: number } | null;
   timezoneId?: string;
   isMobile?: boolean;
   javaScriptEnabled?: boolean;
+  geolocation?: Geolocation;
+  permissions?: readonly string[];
+  userAgent?: string;
   defaultBrowserType?: DeviceDescriptor['defaultBrowserType'];
   baseURL?: string;
   colorScheme?: ColorScheme;
@@ -456,6 +460,7 @@ export interface BrowserContext extends Routing {
   browser(): Browser;
   newPage(): Promise<Page>;
   setOffline(offline: boolean): Promise<void>;
+  setGeolocation(geolocation: Geolocation | null): Promise<void>;
   grantPermissions(permissions: readonly string[], options?: { origin?: string }): Promise<void>;
   addInitScript<Arg>(script: InitScript<Arg>, arg?: Arg): Promise<void>;
   storageState(options?: { path?: string }): Promise<StorageState>;
