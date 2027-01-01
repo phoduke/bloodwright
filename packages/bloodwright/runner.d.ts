@@ -9,7 +9,7 @@ interface FilePayload { name: string; mimeType: string; buffer: Buffer }
 interface Finders {
   locator(selector: string, options?: { hasText?: Text }): Locator;
   frameLocator(selector: string): FrameLocator;
-  getByRole(role: string, options?: TextOptions & { name?: Text; includeHidden?: boolean }): Locator;
+  getByRole(role: string, options?: TextOptions & { name?: Text; includeHidden?: boolean; level?: number }): Locator;
   getByLabel(text: Text, options?: TextOptions): Locator;
   getByText(text: Text, options?: TextOptions): Locator;
   getByPlaceholder(text: Text, options?: TextOptions): Locator;
