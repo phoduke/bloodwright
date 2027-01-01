@@ -633,13 +633,15 @@ export const chromium = {
     const timeout = operationTimeout(options.timeout);
     if (!timeout) throw new TypeError('CDP connection timeout must be greater than zero');
     const worker = attachments.getStore();
+    const baseTimeout = worker?.timeout === undefined ? 30_000 : worker.timeout && Math.max(worker.timeout, 30_000);
+    const clientTimeout = baseTimeout && Math.max(baseTimeout, timeout);
     const deadline = AbortSignal.timeout(timeout);
     const signal = AbortSignal.any([deadline, runtime.getStore()?.signal, worker?.controller.signal].filter(Boolean));
     let client;
     let probing = false;
     const abort = () => { void client.close(); };
     try {
-      client = await launchDirect({ cdpUrl: endpoint, timeout }, signal);
+      client = await launchDirect({ cdpUrl: endpoint, timeout: clientTimeout }, signal);
       signal.throwIfAborted();
       signal.addEventListener('abort', abort, { once: true });
       probing = true;
@@ -654,7 +656,7 @@ export const chromium = {
     } finally {
       signal.removeEventListener('abort', abort);
     }
-    return attachedBrowser(client, timeout, worker?.browsers);
+    return attachedBrowser(client, baseTimeout, worker?.browsers);
   },
 };
 
@@ -697,7 +699,7 @@ function attachedBrowser(client, timeout, workerBrowsers) {
 function execute(units, options, workerIndex, shutdown, shared = false) {
   const controller = new AbortController();
   const browsers = new Set();
-  return attachments.run({ controller, browsers }, () => executeWorker(units, options, workerIndex, shutdown, shared));
+  return attachments.run({ controller, browsers, timeout: options.timeout }, () => executeWorker(units, options, workerIndex, shutdown, shared));
 }
 
 async function executeWorker(units, options, workerIndex, shutdown, shared) {

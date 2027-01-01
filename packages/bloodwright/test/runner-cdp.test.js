@@ -254,3 +254,12 @@ test('interrupting a worker run releases external CDP resources', {
   assert.deepEqual(await done, [143, null]);
   assert.deepEqual((await admin.send('Target.getBrowserContexts')).browserContextIds, []);
 });
+
+test('a short connectOverCDP timeout does not cap subsequent CDP commands', live, async t => {
+  const { endpoint } = await externalBrowser(t);
+  const browser = await runner.chromium.connectOverCDP(endpoint, { timeout: 500 });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const value = await page.evaluate(() => new Promise(resolve => setTimeout(() => resolve('completed'), 800)));
+  assert.equal(value, 'completed');
+});
