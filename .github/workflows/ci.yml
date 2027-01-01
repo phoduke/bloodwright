@@ -187,6 +187,8 @@ jobs:
           npm exec -- playwright install chromium ffmpeg --no-shell
           echo "BLOODWRIGHT_TEST_CHROME=$(node -p 'require("playwright").chromium.executablePath()')" >> "$GITHUB_ENV"
         working-directory: packages/bloodwright
+      - name: Let the downloaded Chromium use its sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: node evals/playwright-api/run.mjs --strict --json api-results.json --markdown "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()

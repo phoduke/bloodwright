@@ -97,14 +97,16 @@ function readRecords(path) {
  * @returns {Promise<Result[]>}
  */
 async function runFile(engine, setup, { file, shard, only, ids }) {
-  const output = join(mkdtempSync(join(setup.work, 'run-')), 'results.ndjson');
+  const records = join(mkdtempSync(join(setup.work, 'run-')), 'results.ndjson');
   /** @type {Map<string, Result>} */
   const results = new Map();
   for (let before = -1; results.size > before; ) {
     before = results.size;
-    const plan = { only, ids, shard, shards, output, done: [...results.keys()] };
-    await runCommand(engine, setup, file, plan);
-    for (const { id, status, error } of readRecords(output)) {
+    const plan = { only, ids, shard, shards, output: records, done: [...results.keys()] };
+    const output = await runCommand(engine, setup, file, plan);
+    if (!existsSync(records) && /error/i.test(output))
+      console.error(`${engine.name} ran no check in ${file}: ${output.slice(-500)}`);
+    for (const { id, status, error } of readRecords(records)) {
       const running = status === 'running';
       results.set(id, running ? { id, status: 'fail', error: workerExited } : { id, status, error });
     }
@@ -129,12 +131,15 @@ async function runCommand(engine, setup, file, plan) {
   const child = spawn(process.execPath, args, {
     cwd: setup.work,
     env: { ...setup.env, CONFORMANCE_PLAN: JSON.stringify(plan) },
-    stdio: 'ignore',
+    stdio: ['ignore', 'pipe', 'pipe'],
     detached: true,
   });
+  let output = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', (data) => (output += data));
   const timer = setTimeout(() => process.kill(-Number(child.pid), 'SIGKILL'), fileTimeout);
   await new Promise((done) => child.on('close', done));
   clearTimeout(timer);
+  return output;
 }
 
 /** @param {Engine} engine @param {Setup} setup @param {Filter} filter */
