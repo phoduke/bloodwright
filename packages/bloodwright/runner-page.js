@@ -1422,6 +1422,7 @@ export class Page extends DirectPage {
 
   #clock;
   #closeContext;
+  #geolocation;
   #inspector;
   #viewport;
   #motionEv = '_m' + randomBytes(5).toString('hex');
@@ -1590,6 +1591,7 @@ export class Page extends DirectPage {
         if (reducedMotion !== undefined) page.media.reducedMotion = reducedMotion;
         commands.push(['Emulation.setEmulatedMedia', mediaParams(page.media)]);
       }
+      commands.push(...page.frameCommands());
       if (options.extraHTTPHeaders) commands.push(['Network.enable', {}]);
       await page.attach(commands);
       if (options.extraHTTPHeaders) page.#network = Promise.resolve();
@@ -1939,6 +1941,25 @@ export class Page extends DirectPage {
 
   async addInitScript(script, arg) {
     await this.#addInitScript(await initScriptSource(script, arg));
+  }
+
+  frameCommands() {
+    const { userAgent, javaScriptEnabled } = this.options;
+    return [
+      ...(userAgent === undefined ? [] : [['Emulation.setUserAgentOverride', { userAgent }]]),
+      ...(javaScriptEnabled === false ? [['Emulation.setScriptExecutionDisabled', { value: true }]] : []),
+      ...(this.#geolocation ? [['Emulation.setGeolocationOverride', this.#geolocation]] : []),
+    ];
+  }
+
+  async setGeolocation(geolocation) {
+    this.#tainted = true;
+    this.#geolocation = geolocation;
+    const [method, params] = geolocation
+      ? ['Emulation.setGeolocationOverride', geolocation] : ['Emulation.clearGeolocationOverride', {}];
+    await this.send(method, params);
+    // A frame can go away meanwhile.
+    await Promise.allSettled((await this.oopifSessions()).map(({ sessionId }) => this.sendTo(sessionId, method, params)));
   }
 
   setOffline(offline) {
