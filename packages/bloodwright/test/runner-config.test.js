@@ -162,7 +162,7 @@ test('built-in device and browser fixtures reflect effective use', async t => {
   const dir = await fixture(t, {
     'playwright.config.ts': `
       import { devices } from '@playwright/test';
-      export default { projects: [{ name: 'default' }, { name: 'mobile', use: devices['iPhone 13'] }] };
+      export default { projects: [{ name: 'default' }, { name: 'mobile', use: devices['Pixel 5'] }] };
     `,
     'options.spec.ts': `
       import assert from 'node:assert/strict';
