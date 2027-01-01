@@ -263,6 +263,31 @@ test('page.waitForResponse matches by URL, glob, RegExp and predicate and reads 
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /2 passed, 0 failed, 0 skipped/);
 });
 
+test('locator strings accept Playwright text engines and reject unsupported ones', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    test('text selector engines', async ({ page }) => {
+      await page.setContent('<button type="submit">Sign In</button><button type="button">Sign In As Guest</button>'
+        + '<p>Test Message 1</p><h1>Test Course</h1>');
+      const submit = page.locator('button[type="submit"], button:has-text("Sign In")');
+      assert.equal(await submit.count(), 2);
+      await submit.first().click();
+      await page.locator('text=Test Message 1').click();
+      await expect(page.locator('h1:text("Test Course")')).toBeVisible();
+      await expect(page.locator('text="Sign In"')).toHaveText('Sign In');
+      await expect(page.locator('button:text-is("Sign In")')).toHaveCount(1);
+      await expect(page.locator('button:has-text("Sign In")')).toHaveCount(2);
+      await expect(page.locator('button[type=submit], button[type=button]')).toHaveCount(2);
+      assert.equal(await page.locator('text=Test Course').count(), 1);
+      assert.throws(() => page.locator('xpath=//button'), /Unsupported selector engine "xpath="/);
+      assert.throws(() => page.locator('button:visible'), /Unsupported selector engine ":visible"/);
+      assert.throws(() => page.locator('button:has-text("Sign In"'), /unterminated :has-text\(\)/);
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
 test('implicit contentinfo and banner roles only apply outside sectioning landmarks', live, async t => {
   const path = await spec(t, `
     import { expect, test } from '@playwright/test';

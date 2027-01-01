@@ -974,6 +974,126 @@ function textQuery(value, exact = false) {
   return value instanceof RegExp ? { pattern: value.source, flags: value.flags } : { text: normalize(value), exact };
 }
 
+const escapePattern = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// Exact, whitespace-normalized match that ignores case, like Playwright's `:text("...")`.
+const exactTextQuery = value => ({ pattern: '^' + escapePattern(normalize(value)) + '$', flags: 'i' });
+const unsupportedPseudoClasses = new Set(['visible', 'right-of', 'left-of', 'above', 'below', 'near', 'nth-match', 'text-matches']);
+
+// Split on a top-level separator, leaving quotes, brackets and parentheses intact.
+function splitSelectorList(selector, separator) {
+  const parts = [];
+  let start = 0, depth = 0, quote = '';
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '[' || ch === '(') depth++;
+    else if ((ch === ']' || ch === ')') && depth > 0) depth--;
+    else if (ch === separator && depth === 0) {
+      parts.push(selector.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(selector.slice(start));
+  return parts;
+}
+
+// A text engine argument: quoted text, /regex/flags, or bare text.
+function parseEngineValue(raw) {
+  const value = raw.trim();
+  if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.at(-1) === value[0]) {
+    return { value: value.slice(1, -1).replace(/\\(["'\\])/g, '$1'), quoted: true };
+  }
+  const regex = /^\/(.+)\/([a-z]*)$/s.exec(value);
+  if (regex) {
+    try { return { regex: new RegExp(regex[1], regex[2]) }; } catch { /* fall through to plain text */ }
+  }
+  return { value, quoted: false };
+}
+
+// Compile one selector list item into runner selector steps.
+function parseSelectorPart(part) {
+  let css = part.trim();
+  if (!css) throw new Error('Invalid selector: empty selector');
+  if (css.startsWith('text=')) {
+    const { value, quoted, regex } = parseEngineValue(css.slice(5));
+    if (regex) return [{ kind: 'text', query: textQuery(regex) }];
+    return [{ kind: 'text', query: quoted ? exactTextQuery(value) : textQuery(value) }];
+  }
+  const engine = /^([a-z][a-z-]*)=/.exec(css);
+  if (engine) {
+    if (engine[1] === 'css') css = css.slice(4);
+    else throw new Error('Unsupported selector engine "' + engine[1] + '="');
+  }
+  const filters = [];
+  let base = '', index = 0, depth = 0, quote = '';
+  while (index < css.length) {
+    const ch = css[index];
+    if (quote) {
+      if (ch === '\\') index++;
+      else if (ch === quote) quote = '';
+      index++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; base += ch; index++; continue; }
+    if (ch === '[') { depth++; base += ch; index++; continue; }
+    if (ch === ']') { if (depth > 0) depth--; base += ch; index++; continue; }
+    if (ch === ':' && depth === 0) {
+      const name = /^:([a-z][a-z-]*)/i.exec(css.slice(index))?.[1]?.toLowerCase();
+      const open = name && css[index + 1 + name.length] === '(' ? index + 1 + name.length : -1;
+      if (name && open !== -1) {
+        // Find the matching close parenthesis, honoring quotes.
+        let end = open + 1, inner = 0, innerQuote = '';
+        for (; end < css.length; end++) {
+          const c = css[end];
+          if (innerQuote) {
+            if (c === '\\') end++;
+            else if (c === innerQuote) innerQuote = '';
+          } else if (c === '"' || c === "'") innerQuote = c;
+          else if (c === '(') inner++;
+          else if (c === ')') { if (inner === 0) break; inner--; }
+        }
+        if (end >= css.length) throw new Error('Invalid selector: unterminated :' + name + '()');
+        const arg = css.slice(open + 1, end);
+        if (name === 'has-text' || name === 'text' || name === 'text-is') {
+          const { value, quoted, regex } = parseEngineValue(arg);
+          if (regex) filters.push(textQuery(regex));
+          else if (name === 'has-text') filters.push(textQuery(value));
+          else if (name === 'text') filters.push(quoted ? exactTextQuery(value) : textQuery(value));
+          else filters.push(textQuery(value, true));
+          index = end + 1;
+          continue;
+        }
+        if (unsupportedPseudoClasses.has(name)) throw new Error('Unsupported selector engine ":' + name + '()"');
+        base += css.slice(index, end + 1);
+        index = end + 1;
+        continue;
+      }
+      if (name && unsupportedPseudoClasses.has(name)) throw new Error('Unsupported selector engine ":' + name + '"');
+    }
+    base += ch;
+    index++;
+  }
+  const trimmed = base.trim();
+  if (!trimmed && !filters.length) throw new Error('Invalid selector: empty selector');
+  const steps = trimmed ? [{ kind: 'css', query: trimmed }] : [{ kind: 'css', query: '*' }];
+  for (const query of filters) steps.push({ kind: 'filter', query });
+  return steps;
+}
+
+// A Playwright selector string: a comma list of items, each with an optional engine prefix.
+function compileSelector(page, base, selector, options) {
+  if (typeof selector !== 'string') throw new TypeError('Selector must be a string');
+  let result;
+  for (const part of splitSelectorList(selector, ',')) {
+    const candidate = new Locator(page, [...base, ...parseSelectorPart(part)]);
+    result = result ? result.or(candidate) : candidate;
+  }
+  return options === undefined ? result : result.filter(options);
+}
+
 const buttonBits = { left: 1, right: 2, middle: 4 };
 
 class Mouse {
@@ -2074,7 +2194,7 @@ export class Locator {
     return this.#add('or', other.selectors);
   }
   filter({ hasText } = {}) { return hasText === undefined ? this : this.#add('filter', textQuery(hasText)); }
-  locator(css, options) { return this.#add('css', css).filter(options); }
+  locator(css, options) { return compileSelector(this.page, this.selectors, css, options); }
   frameLocator(selector) { return this.#add('css', selector).contentFrame(); }
   contentFrame() { return new FrameLocator(this.page, this.selectors); }
   getByRole(role, { name, exact, includeHidden } = {}) {
