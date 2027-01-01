@@ -1129,7 +1129,7 @@ test('runner clock controls real browser time, timers, and animation frames acro
     test('fixed and system times change Date without rearranging scheduled timers', async ({ page }) => {
       await page.clock.setFixedTime(epoch);
       await page.evaluate(() => setTimeout(() => { window.fixedResult = [Date.now(), +new Date(), performance.now()]; }, 15));
-      const result = await page.waitForFunction('window.fixedResult', undefined, { timeout: 2_000 });
+      const result = await (await page.waitForFunction('window.fixedResult', undefined, { timeout: 2_000 })).jsonValue();
       assert.deepEqual(result.slice(0, 2), [epoch, epoch]);
       assert.ok(result[2] >= 15);
 
