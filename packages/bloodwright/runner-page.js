@@ -2099,7 +2099,7 @@ export class Page extends DirectPage {
           });
         } catch (error) {
           if (this.#isoContextId === contextId) this.#isoContextId = undefined;
-          if (!attempt && /Could not find object with given id|Cannot find context with|Execution context was destroyed/.test(error.message)) {
+          if (!attempt && contextLost.test(error.message)) {
             continue;
           }
           throw error;
@@ -2129,7 +2129,7 @@ export class Page extends DirectPage {
         });
       } catch (error) {
         if (this.#inspector === inspector) this.#inspector = undefined;
-        if (attempt || !/Could not find object with given id|Cannot find context with|Execution context was destroyed/.test(error.message)) {
+        if (attempt || !contextLost.test(error.message)) {
           throw error;
         }
         continue;
