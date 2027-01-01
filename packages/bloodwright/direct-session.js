@@ -255,8 +255,14 @@ export class DirectPage extends EventEmitter {
     return options?.settled ? Promise.allSettled(promises) : Promise.all(promises);
   }
 
-  async #attach(commands) {
+  /** Subclasses can supply a session the browser already attached, which may be paused before its first script. */
+  async openSession() {
     const { sessionId } = await this.client.send('Target.attachToTarget', { targetId: this.targetId, flatten: true });
+    return sessionId;
+  }
+
+  async #attach(commands) {
+    const sessionId = await this.openSession();
     if (this.isClosed()) throw new Error('Tab is closed');
     this.#sessionIdValue = sessionId;
     this.#bindEvents(sessionId);

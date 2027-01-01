@@ -101,6 +101,7 @@
     "runner-frames.js",
     "runner-page.js",
     "runner-route.js",
+    "runner-targets.js",
     "runner-request.js",
     "runner-storage.js",
     "runner-config.js",

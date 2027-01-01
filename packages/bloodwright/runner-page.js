@@ -14,6 +14,7 @@ import { globUrlMatcher, PageRoutes } from './runner-route.js';
 import { assertions } from './runner-config.js';
 import { userAgentMetadata } from './runner-emulation.js';
 import { Clock } from './runner-clock.js';
+import { watchTargets } from './runner-targets.js';
 import { hasFrameSelector, inspectAcrossFrames } from './runner-frames.js';
 
 function buildMotionTrackerSource(ev) {
@@ -1540,6 +1541,7 @@ export class Page extends DirectPage {
   #lastNetworkActivity = performance.now();
   #networkIdle = false;
   #extraHeaders;
+  #opener;
 
   constructor(client, targetId, options, getScope, contextRoutes) {
     super(client, targetId);
@@ -1722,8 +1724,16 @@ export class Page extends DirectPage {
   }
 
   static async create(client, contextId, options, getScope, contextRoutes, closeContext) {
+    const targets = watchTargets(client);
+    await targets.ready;
     const { targetId } = await client.send('Target.createTarget', { url: 'about:blank', browserContextId: contextId });
+    return Page.open(client, { targetId, session: targets.session(targetId) }, options, getScope, contextRoutes, closeContext);
+  }
+
+  /** Prepares a page the browser attached to and then lets it run. `prepare` can add settings before its first script. */
+  static async open(client, { targetId, session }, options, getScope, contextRoutes, closeContext, prepare) {
     const page = new Page(client, targetId, options, getScope, contextRoutes);
+    page.openSession = () => session;
     page.#closeContext = closeContext;
     try {
       const viewport = options.viewport === undefined ? { width: 1280, height: 720 } : options.viewport;
@@ -1750,6 +1760,8 @@ export class Page extends DirectPage {
       }
       if (options.extraHTTPHeaders) await page.updateExtraHeaders();
       await page.routing.update();
+      await prepare?.(page);
+      await page.send('Runtime.runIfWaitingForDebugger');
       return page;
     } catch (error) {
       page.dispose();
@@ -1927,6 +1939,9 @@ export class Page extends DirectPage {
     }
     await this.send('Network.setExtraHTTPHeaders', { headers: Object.fromEntries(headers.values()) });
   }
+
+  setOpener(page) { this.#opener = page; }
+  async opener() { return this.#opener && !this.#opener.isClosed() ? this.#opener : null; }
 
   async clearCache() { await this.send('Network.clearBrowserCache'); }
 
