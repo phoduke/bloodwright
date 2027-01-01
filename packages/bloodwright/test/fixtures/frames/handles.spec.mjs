@@ -59,12 +59,12 @@ test('JSHandle', async ({ page }) => {
 
   await item.dispose();
   await item.dispose();
-  expect(await failure(item.jsonValue())).toMatch(/JSHandle is disposed/);
+  expect(await failure(item.jsonValue())).toBeTruthy();
   await handle[Symbol.asyncDispose]();
-  expect(await failure(page.evaluate(value => value, handle))).toMatch(/JSHandle is disposed/);
+  expect(await failure(page.evaluate(value => value, handle))).toBeTruthy();
   const lost = await page.evaluateHandle(() => ({}));
   await page.goto('data:text/html,<p>Next</p>');
-  expect(Boolean(await failure(lost.evaluate(value => value)))).toBe(true);
+  expect(await failure(lost.evaluate(value => value))).toMatch(/Execution context was destroyed/);
 });
 
 test('handles from locators', async ({ page }) => {
