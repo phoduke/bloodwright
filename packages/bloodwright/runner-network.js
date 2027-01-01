@@ -189,6 +189,7 @@ export class PageNetwork {
       this.#finish(key, 'requestfinished');
     }
     const frame = event.frameId ? this.#page.frameById(event.frameId) : worker ? this.#page.mainFrame() : undefined;
+    if (!frame) return;
     const request = new Request(event, frame, redirectedFrom);
     this.#requests.set(key, request);
     if (request.isFavicon) return;

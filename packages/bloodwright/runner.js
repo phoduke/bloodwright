@@ -11,7 +11,7 @@ import { launchDirect } from './direct.js';
 import { shareBrowser, sharedBrowserClient } from './shared-browser.js';
 import { operationTimeout } from './launcher.js';
 import { filterCookies, fromProtocolCookie, toProtocolCookie } from './runner-cookies.js';
-import { closedMessage, waitForEvent } from './runner-events.js';
+import { closedMessage, manageListeners, waitForEvent } from './runner-events.js';
 import { checkHeaders, DownloadStore, expect as pageExpect, initScriptSource, Page } from './runner-page.js';
 import { Routes } from './runner-route.js';
 import { APIRequestContext, createRequestContext, request } from './runner-request.js';
@@ -596,7 +596,7 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
   }
   const targets = watchTargets(client);
   targets.watch(browserContextId, target => { if (!closing) void openPopup(target).catch(() => {}); });
-  const context = Object.defineProperties(new EventEmitter(), Object.getOwnPropertyDescriptors({
+  const context = Object.defineProperties(manageListeners(new EventEmitter()), Object.getOwnPropertyDescriptors({
     browser: () => browserValue,
     pages: livePages,
     isClosed: () => Boolean(closing),
@@ -756,6 +756,12 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
     },
     async [Symbol.asyncDispose]() { await context.close(); },
   }));
+  context.on('newListener', event => {
+    if (event !== 'download') return;
+    touched = true;
+    activeDownloads.add(downloads);
+    void downloads.enable().catch(() => {});
+  });
   if (settings.storageState !== undefined || settings.permissions?.length) {
     try {
       if (settings.permissions?.length) await context.grantPermissions(settings.permissions);

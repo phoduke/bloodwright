@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { expect } from '@playwright/test';
 import { test } from './server.mjs';
 
@@ -164,4 +165,117 @@ test('a websocket reports a failed connection', async ({ page, url }) => {
   const [socket] = await Promise.all([page.waitForEvent('websocket'), page.evaluate(() => { new WebSocket('ws://localhost:1/x'); })]);
   expect(socket.url()).toBe('ws://localhost:1/x');
   if (!socket.isClosed()) await socket.waitForEvent('close').catch(() => {});
+});
+
+test('a websocket reports its frames and close', async ({ page, url }) => {
+  await page.goto(url + '/a');
+  const [socket] = await Promise.all([page.waitForEvent('websocket'), page.evaluate(() => {
+    window.socket = new WebSocket('ws://' + location.host + '/ws');
+  })]);
+  expect((await socket.waitForEvent('framereceived')).payload).toBe('hi');
+  expect(socket.isClosed()).toBe(false);
+  const sent = socket.waitForEvent('framesent');
+  await page.evaluate(() => window.socket.send('x'));
+  expect((await sent).payload).toBe('x');
+  await Promise.all([socket.waitForEvent('close'), page.evaluate(() => window.socket.close())]);
+  expect(socket.isClosed()).toBe(true);
+});
+
+test('a redirect links two requests', async ({ page, url }) => {
+  const seen = [];
+  page.on('request', request => seen.push(request));
+  const response = await page.goto(url + '/redirect');
+  expect(seen.map(request => request.url())).toEqual([url + '/redirect', url + '/a']);
+  expect(seen[1].redirectedFrom() === seen[0] && seen[0].redirectedTo() === seen[1]).toBe(true);
+  expect((await seen[0].response()).status()).toBe(302);
+  expect(response.request() === seen[1]).toBe(true);
+});
+
+test('a cross-origin preflight is reported alike', async ({ page, url }) => {
+  await page.goto(url + '/a');
+  const seen = [];
+  page.on('request', request => seen.push(request.method()));
+  await page.evaluate(target => fetch(target, { headers: { 'x-a': '1' } }), url.replace('localhost', '127.0.0.1') + '/cors');
+  expect(seen).toEqual(['GET']);
+});
+
+test('a download can be read, saved and deleted', async ({ page, context, url }) => {
+  const seen = [];
+  context.on('download', download => seen.push(download));
+  await page.setContent(`<a href="${url}/download">d</a>`);
+  const waiting = page.waitForEvent('download');
+  await page.locator('a').click();
+  const download = await waiting;
+  expect(seen.length === 1 && seen[0] === download).toBe(true);
+  let text = '';
+  for await (const chunk of await download.createReadStream()) text += chunk;
+  expect(text).toBe('data');
+  const path = await download.path();
+  await download.delete();
+  expect(existsSync(path)).toBe(false);
+  expect((await download.saveAs(path + '-copy').catch(error => error)).message).toContain('File already deleted');
+});
+
+test('a canceled download fails', async ({ page, url }) => {
+  await page.setContent(`<a href="${url}/stream">d</a>`);
+  const [download] = await Promise.all([page.waitForEvent('download'), page.locator('a').click()]);
+  await download.cancel();
+  expect(await download.failure()).toBe('canceled');
+  expect((await download.path().catch(error => error)).message).toContain('canceled');
+});
+
+test('on() receives downloads and file choosers', async ({ page, url }) => {
+  const seen = [];
+  page.on('download', () => seen.push('download'));
+  page.on('filechooser', async chooser => {
+    await chooser.setFiles([{ name: 'a', mimeType: 'text/plain', buffer: Buffer.from('1') }]);
+    seen.push('filechooser');
+  });
+  await page.setContent(`<a href="${url}/download">d</a><input type=file>`);
+  await page.locator('input').click();
+  await expect.poll(() => seen).toEqual(['filechooser']);
+  await page.locator('a').click();
+  await expect.poll(() => seen).toEqual(['filechooser', 'download']);
+  expect(await page.evaluate(() => document.querySelector('input').files.length)).toBe(1);
+});
+
+test('removeAllListeners can wait for running listeners', async ({ page, context }) => {
+  let done = 0, calls = 0;
+  for (const target of [page, context]) {
+    target.on('console', async () => {
+      calls++;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      done++;
+      throw new Error('ignored');
+    });
+  }
+  const logged = page.waitForEvent('console');
+  await page.evaluate(() => console.log(1));
+  await logged;
+  await expect.poll(() => calls).toBe(2);
+  await page.removeAllListeners('console', { behavior: 'wait' });
+  await context.removeAllListeners('console', { behavior: 'wait' });
+  expect(done).toBe(2);
+  await page.evaluate(() => console.log(2));
+  page.removeAllListeners();
+  context.removeAllListeners();
+  await page.setContent('<b>x</b>');
+  expect([await page.locator('b').textContent(), calls]).toEqual(['x', 2]);
+});
+
+test('a cross-site frame reports requests and messages', async ({ page, url }) => {
+  await page.goto(url + '/a');
+  const requested = page.waitForEvent('request', request => request.url().includes('/b'));
+  await page.evaluate(src => {
+    const frame = document.createElement('iframe');
+    frame.src = src;
+    document.body.append(frame);
+  }, url.replace('localhost', '127.0.0.1') + '/b');
+  const request = await requested;
+  const frame = request.frame();
+  expect(frame.parentFrame() === page.mainFrame()).toBe(true);
+  await frame.waitForLoadState?.();
+  const logged = page.waitForEvent('console', message => message.text() === 'inner');
+  await frame.evaluate(() => console.log('inner'));
+  expect((await logged).page() === page).toBe(true);
 });

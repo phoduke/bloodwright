@@ -1,15 +1,15 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
-import { copyFile, readFile, rm, stat } from 'node:fs/promises';
+import { createReadStream, mkdtempSync } from 'node:fs';
+import { copyFile, mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { STATUS_CODES } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { DirectPage, modifierMask } from './direct-session.js';
 import { operationTimeout } from './launcher.js';
 import { matchesAriaSnapshot, parseAriaSnapshot } from './runner-aria.js';
-import { closedMessage, TimeoutError, waitForEvent } from './runner-events.js';
+import { closedMessage, manageListeners, TimeoutError, waitForEvent } from './runner-events.js';
 import { globUrlMatcher, PageRoutes } from './runner-route.js';
 import { assertions } from './runner-config.js';
 import { userAgentMetadata } from './runner-emulation.js';
@@ -1362,15 +1362,33 @@ export class DownloadStore {
       const { promise, resolve } = Promise.withResolvers();
       this.#pending.set(guid, resolve);
       const file = join(this.#directory, guid);
+      let deleted = false;
       const path = async () => {
         const failure = await promise;
-        if (failure) throw new Error('Download failed: ' + failure);
+        if (failure) throw new Error(failure);
         return file;
       };
-      page.emit('download', {
+      const readable = async () => {
+        if (deleted) throw new Error('File already deleted. Save before deleting.');
+        return path();
+      };
+      page.announce('download', {
         page: () => page, url: () => url, suggestedFilename: () => suggestedFilename,
         path, failure: () => promise,
-        async saveAs(destination) { await copyFile(await path(), destination); },
+        async saveAs(destination) {
+          const source = await readable();
+          await mkdir(dirname(destination), { recursive: true });
+          await copyFile(source, destination);
+        },
+        createReadStream: async () => createReadStream(await readable()),
+        cancel: async () => {
+          await this.client.send('Browser.cancelDownload', { guid, browserContextId: this.browserContextId });
+        },
+        async delete() {
+          await path();
+          deleted = true;
+          await rm(file, { force: true });
+        },
       });
     } else if (method === 'Browser.downloadProgress' && params.state !== 'inProgress') {
       this.#pending.get(params.guid)?.(params.state === 'completed' ? null : params.state);
@@ -1418,10 +1436,11 @@ export class Page extends DirectPage {
   #childRuntimeEnabled = new Set();
   #network;
   #requests = new Map();
-  #traffic = new PageNetwork(this, (...args) => this.#announce(...args));
-  #messages = new PageMessages(this, (...args) => this.#announce(...args));
+  #traffic = new PageNetwork(this, (...args) => this.announce(...args));
+  #messages = new PageMessages(this, (...args) => this.announce(...args));
   #workers = new Map();
   #dialog;
+  #enabledEvents = new Map();
   #networkLoader;
   #domContentLoaded = false;
   #lastNetworkActivity = performance.now();
@@ -1438,6 +1457,9 @@ export class Page extends DirectPage {
     this.mouse = new Mouse(this);
     this.#clock = new Clock(this, (fn, arg) => this.#addInitScript(scriptSource(fn, arg)));
     this.media = {};
+    manageListeners(this);
+    this.on('newListener', event => this.#listenerAdded(event));
+    this.on('removeListener', event => this.#listenerRemoved(event));
     this.on('protocol', (method, params) => {
       if (method === 'Runtime.executionContextCreated') {
         const ctx = params?.context;
@@ -1499,7 +1521,7 @@ export class Page extends DirectPage {
         if (this.#requests.delete(params.requestId) && !this.#requests.size) this.#lastNetworkActivity = performance.now();
       }
       this.#observe(method, params);
-      if (method === 'Page.loadEventFired') this.#announce('load', this, { contextEvent: 'pageload' });
+      if (method === 'Page.loadEventFired') this.announce('load', this, { contextEvent: 'pageload' });
       else if (method === 'Page.domContentEventFired') {
         this.#domContentLoaded = true;
         this.emit('domcontentloaded', this);
@@ -1538,7 +1560,7 @@ export class Page extends DirectPage {
   }
 
   /** Emits an event on the page and its context, in Playwright's order. */
-  #announce(event, value, { contextEvent = event, contextValue = value, pageFirst = false } = {}) {
+  announce(event, value, { contextEvent = event, contextValue = value, pageFirst = false } = {}) {
     const context = this.context?.();
     const handled = pageFirst && this.emit(event, value);
     const inContext = context?.emit(contextEvent, contextValue) ?? false;
@@ -1558,7 +1580,7 @@ export class Page extends DirectPage {
       dismiss: () => answer('dismiss', { accept: false }),
     };
     this.#dialog = { value: dialog, handled: false };
-    if (!this.#announce('dialog', dialog) && hasBrowserHandler !== false) {
+    if (!this.announce('dialog', dialog) && hasBrowserHandler !== false) {
       void (type === 'beforeunload' ? dialog.accept() : dialog.dismiss()).catch(() => {});
     }
   }
@@ -1566,10 +1588,10 @@ export class Page extends DirectPage {
   #closeDialog() {
     const dialog = this.#dialog?.value;
     this.#dialog = undefined;
-    if (dialog) this.#announce('dialogclosed', dialog);
+    if (dialog) this.announce('dialogclosed', dialog);
   }
 
-  mainFrameNavigated(frame) { this.#announce('framenavigated', frame); }
+  mainFrameNavigated(frame) { this.announce('framenavigated', frame); }
 
   // #openDialog answers the dialogs that nobody listens for.
   handlesDialogs() { return true; }
@@ -1625,18 +1647,18 @@ export class Page extends DirectPage {
     if (method === 'Page.frameAttached') {
       const parent = this.#childFrames.get(params.parentFrameId)
         ?? (params.parentFrameId === this.sessionInfo().frameId ? this.mainFrame() : undefined);
-      if (parent && !this.#childFrames.has(params.frameId)) this.#announce('frameattached', this.childFrame(params.frameId, parent));
+      if (parent && !this.#childFrames.has(params.frameId)) this.announce('frameattached', this.childFrame(params.frameId, parent));
     } else if (method === 'Page.frameNavigated') {
       const frame = params.frame.id === this.sessionInfo().frameId ? this.mainFrame() : this.#childFrames.get(params.frame.id);
       if (!frame) return;
       for (const child of frame.childFrames()) this.#detachFrame(child);
       frame.navigated(params.frame);
       if (frame === this.mainFrame()) this.#messages.navigated();
-      else this.#announce('framenavigated', frame);
+      else this.announce('framenavigated', frame);
     } else if (method === 'Page.navigatedWithinDocument') {
       const frame = this.#childFrames.get(params.frameId);
       frame?.navigated({ url: params.url });
-      if (frame) this.#announce('framenavigated', frame);
+      if (frame) this.announce('framenavigated', frame);
     } else if (method === 'Page.frameDetached' && params.reason !== 'swap') {
       const frame = this.#childFrames.get(params.frameId);
       if (frame) this.#detachFrame(frame);
@@ -1644,6 +1666,8 @@ export class Page extends DirectPage {
   }
 
   async frameAttached(sessionId, frameId) {
+    for (const method of ['Network.enable', 'Log.enable']) void this.client.send(method, {}, sessionId).catch(() => {});
+    void Promise.resolve().then(() => this.getFrameDefaultContextId(sessionId, frameId));
     await this.client.send('Page.enable', {}, sessionId);
     const { frameTree } = await this.client.send('Page.getFrameTree', {}, sessionId);
     const add = ({ frame, childFrames = [] }, parent) => {
@@ -1658,7 +1682,7 @@ export class Page extends DirectPage {
     for (const child of frame.childFrames()) this.#detachFrame(child);
     for (const [id, known] of this.#childFrames) if (known === frame) this.#childFrames.delete(id);
     frame.detach();
-    this.#announce('framedetached', frame);
+    this.announce('framedetached', frame);
   }
 
   childFrame(id, parent) {
@@ -1935,7 +1959,7 @@ export class Page extends DirectPage {
     this.routing.dispose();
     super.dispose();
     for (const sessionId of [...this.#workers.keys()]) this.workerDetached(sessionId);
-    this.#announce('close', this, { contextEvent: 'pageclose' });
+    this.announce('close', this, { contextEvent: 'pageclose' });
   }
 
   evaluate(expression, arg) { return this.mainFrame().evaluate(expression, arg); }
@@ -2149,27 +2173,29 @@ export class Page extends DirectPage {
       const { promise, fail } = waitForEvent(this, event, {
         predicate, timeout, signal: options.signal, scope: this.signal,
         failures: [[this, 'close', closed], [this, 'crash', () => new Error('Page crashed')], [this.client, 'disconnect', closed]],
-        settled: () => {
-          if (event === 'filechooser' && !this.listenerCount(event) && !this.isClosed()) {
-            void super.send('Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
-          }
-        },
       });
-      void this.#enableEvent(event).catch(fail);
+      void this.#enabledEvents.get(event)?.catch(fail);
       return promise;
     });
     void promise.catch(() => {});
     return promise;
   }
 
-  async #enableEvent(event) {
-    if (event === 'download') {
-      this.#tainted = true;
-      await this.enableDownloads();
-    } else if (event === 'filechooser') {
-      this.#tainted = true;
-      await this.send('Page.setInterceptFileChooserDialog', { enabled: true });
-    } else if (event === 'response') await this.#ensureNetwork();
+  /** Some events need a browser setting while anyone listens. The browser applies it before later actions. */
+  #listenerAdded(event) {
+    if (this.listenerCount(event) || this.isClosed()) return;
+    let enabled;
+    if (event === 'download') enabled = this.enableDownloads?.();
+    else if (event === 'filechooser') enabled = super.send('Page.setInterceptFileChooserDialog', { enabled: true });
+    else return;
+    this.#tainted = true;
+    this.#enabledEvents.set(event, enabled);
+    void enabled?.catch(() => {});
+  }
+
+  #listenerRemoved(event) {
+    if (event !== 'filechooser' || this.listenerCount(event) || this.isClosed()) return;
+    void super.send('Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
   }
 
   async #addInitScript(source) {
