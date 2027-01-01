@@ -371,17 +371,24 @@ export async function inspectAcrossFrames(page, args, { returnByValue = true, us
     const orIndex = selectors.findIndex(s => s.kind === 'or');
     if (orIndex !== -1) {
       const left = selectors.slice(0, orIndex);
-      const right = selectors[orIndex].query;
-      const tail = selectors.slice(orIndex + 1);
+      let endOr = orIndex;
+      const orBranches = [];
+      while (endOr < selectors.length && selectors[endOr].kind === 'or') {
+        orBranches.push(selectors[endOr].query);
+        endOr++;
+      }
+      const tail = selectors.slice(endOr);
       const [leftHost, leftInner] = splitAtLastFrame(left);
-      const [rightHost, rightInner] = splitAtLastFrame(right);
-      if (leftHost.length > 0 && JSON.stringify(leftHost) === JSON.stringify(rightHost) && !hasFrameSelector(tail)) {
+      const leftHostKey = JSON.stringify(leftHost);
+      const splitBranches = orBranches.map(branch => splitAtLastFrame(branch));
+      if (leftHost.length > 0 && !hasFrameSelector(tail)
+        && splitBranches.every(([host]) => JSON.stringify(host) === leftHostKey)) {
         return await runChain(
-          [...leftHost, ...leftInner, { kind: 'or', query: rightInner }, ...tail],
+          [...leftHost, ...leftInner, ...splitBranches.map(([, inner]) => ({ kind: 'or', query: inner })), ...tail],
           operation, extraArgs, oopifs,
         );
       }
-      const branches = [left, right];
+      const branches = [left, ...orBranches];
       const runBranch = (branch, op, extra = extraArgs, opts = { returnByValue, userGesture }) =>
         hasFrameSelector(branch)
           ? runChain(branch, op, extra, oopifs)

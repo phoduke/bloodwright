@@ -455,7 +455,13 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
         const node = nodes.at(index);
         nodes = node ? [node] : [];
       } else if (kind === 'filter') {
-        nodes = nodes.filter(el => match(assertionText(el), query));
+        nodes = nodes.filter(el => (!selector.leaf || !el.matches('script,style,noscript,head,head *'))
+          && match(assertionText(el), query));
+        if (selector.leaf) {
+          const ancestors = new Set();
+          for (const el of nodes) for (let parent = shadowParent(el); parent; parent = shadowParent(parent)) ancestors.add(parent);
+          nodes = nodes.filter(el => !ancestors.has(el));
+        }
       } else if (kind === 'css') {
         nodes = [...new Set(nodes.flatMap(el => queryOpenRoots(el, query)))];
       } else if (kind === 'frame') {
@@ -972,6 +978,168 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
 
 function textQuery(value, exact = false) {
   return value instanceof RegExp ? { pattern: value.source, flags: value.flags } : { text: normalize(value), exact };
+}
+
+const unsupportedPseudoClasses = new Set(['visible', 'right-of', 'left-of', 'above', 'below', 'near', 'nth-match', 'text-matches']);
+
+// Split on a top-level separator, leaving quotes, escapes, brackets and parentheses intact.
+function splitSelectorList(selector, separator) {
+  const parts = [];
+  let start = 0, depth = 0, quote = '';
+  for (let i = 0; i < selector.length; i++) {
+    const ch = selector[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = '';
+    } else if (ch === '\\') i++;
+    else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '[' || ch === '(') depth++;
+    else if ((ch === ']' || ch === ')') && depth > 0) depth--;
+    else if (ch === separator && depth === 0) {
+      parts.push(selector.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(selector.slice(start));
+  return parts;
+}
+
+// A text engine argument: quoted text, /regex/flags, or bare text.
+function parseEngineValue(raw) {
+  const value = raw.trim();
+  if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.at(-1) === value[0]) {
+    let closedAt = -1;
+    for (let i = 1; i < value.length; i++) {
+      if (value[i] === '\\') i++;
+      else if (value[i] === value[0]) { closedAt = i; break; }
+    }
+    if (closedAt === value.length - 1) {
+      return { value: value.slice(1, -1).replace(/\\(["'\\])/g, '$1'), quoted: true };
+    }
+  }
+  const regex = /^\/(.+)\/([a-z]*)$/s.exec(value);
+  if (regex) {
+    try { return { regex: new RegExp(regex[1], regex[2]) }; } catch { /* fall through to plain text */ }
+  }
+  return { value, quoted: false };
+}
+
+// Compile one selector list item into runner selector steps.
+function parseSelectorPart(part) {
+  let css = part.trim();
+  if (!css) throw new Error('Invalid selector: empty selector');
+  if (css.startsWith('text=')) {
+    const { value, quoted, regex } = parseEngineValue(css.slice(5));
+    if (regex) return [{ kind: 'text', query: textQuery(regex) }];
+    return [{ kind: 'text', query: textQuery(value, quoted) }];
+  }
+  const engine = /^([a-z][a-z-]*)=/.exec(css);
+  if (engine) {
+    if (engine[1] === 'css') css = css.slice(4);
+    else throw new Error('Unsupported selector engine "' + engine[1] + '="');
+  }
+  const steps = [];
+  let filters = [];
+  let base = '', index = 0, depth = 0, quote = '';
+  const flush = () => {
+    const trimmed = base.trim();
+    if (!trimmed && !filters.length) return;
+    steps.push(trimmed ? { kind: 'css', query: trimmed } : { kind: 'css', query: '*' });
+    for (const filter of filters) steps.push(filter);
+    base = '';
+    filters = [];
+  };
+  while (index < css.length) {
+    const ch = css[index];
+    if (quote) {
+      base += ch;
+      if (ch === '\\') {
+        if (index + 1 < css.length) base += css[++index];
+      } else if (ch === quote) quote = '';
+      index++;
+      continue;
+    }
+    if (ch === '\\') {
+      base += ch;
+      if (index + 1 < css.length) base += css[++index];
+      index++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; base += ch; index++; continue; }
+    if (ch === '[') { depth++; base += ch; index++; continue; }
+    if (ch === ']') { if (depth > 0) depth--; base += ch; index++; continue; }
+    if (depth === 0 && filters.length > 0 && /\s|>|\+|~/.test(ch)) {
+      let next = index;
+      while (next < css.length && /\s/.test(css[next])) next++;
+      if (next >= css.length) break;
+      const combinator = css[next];
+      if (combinator === '+' || combinator === '~') {
+        throw new Error('Unsupported selector: sibling combinator "' + combinator + '" after text pseudo-class');
+      }
+      flush();
+      if (combinator === '>') {
+        next++;
+        while (next < css.length && /\s/.test(css[next])) next++;
+        base = ':scope > ';
+      }
+      index = next;
+      continue;
+    }
+    if (ch === ':' && depth === 0) {
+      if (css[index + 1] === ':') { base += '::'; index += 2; continue; }
+      const name = /^:([a-z][a-z-]*)/i.exec(css.slice(index))?.[1]?.toLowerCase();
+      const open = name && css[index + 1 + name.length] === '(' ? index + 1 + name.length : -1;
+      if (name && open !== -1) {
+        // Find the matching close parenthesis, honoring quotes.
+        let end = open + 1, inner = 0, innerQuote = '';
+        for (; end < css.length; end++) {
+          const c = css[end];
+          if (innerQuote) {
+            if (c === '\\') end++;
+            else if (c === innerQuote) innerQuote = '';
+          } else if (c === '"' || c === "'") innerQuote = c;
+          else if (c === '(') inner++;
+          else if (c === ')') { if (inner === 0) break; inner--; }
+        }
+        if (end >= css.length) throw new Error('Invalid selector: unterminated :' + name + '()');
+        const arg = css.slice(open + 1, end);
+        if (name === 'has-text' || name === 'text' || name === 'text-is') {
+          const { value, regex } = parseEngineValue(arg);
+          const query = regex ? textQuery(regex) : textQuery(value, name === 'text-is');
+          filters.push(name === 'has-text' ? { kind: 'filter', query } : { kind: 'filter', query, leaf: true });
+          index = end + 1;
+          continue;
+        }
+        if (unsupportedPseudoClasses.has(name)) throw new Error('Unsupported selector engine ":' + name + '()"');
+        base += css.slice(index, end + 1);
+        index = end + 1;
+        continue;
+      }
+      if (name && unsupportedPseudoClasses.has(name)) throw new Error('Unsupported selector engine ":' + name + '"');
+    }
+    base += ch;
+    index++;
+  }
+  flush();
+  if (!steps.length) throw new Error('Invalid selector: empty selector');
+  return steps;
+}
+
+// A Playwright selector string: a comma list of items, each with an optional engine prefix.
+function compileSelector(page, base, selector, options) {
+  if (typeof selector !== 'string') throw new TypeError('Selector must be a string');
+  const parts = selector.trimStart().startsWith('text=') ? [selector] : splitSelectorList(selector, ',');
+  const compiled = parts.map(parseSelectorPart);
+  let result;
+  if (compiled.every(steps => steps.length === 1 && steps[0].kind === 'css')) {
+    result = new Locator(page, [...base, { kind: 'css', query: compiled.map(steps => steps[0].query).join(', ') }]);
+  } else {
+    for (const steps of compiled) {
+      const candidate = new Locator(page, [...base, ...steps]);
+      result = result ? result.or(candidate) : candidate;
+    }
+  }
+  return options === undefined ? result : result.filter(options);
 }
 
 const buttonBits = { left: 1, right: 2, middle: 4 };
@@ -2074,7 +2242,7 @@ export class Locator {
     return this.#add('or', other.selectors);
   }
   filter({ hasText } = {}) { return hasText === undefined ? this : this.#add('filter', textQuery(hasText)); }
-  locator(css, options) { return this.#add('css', css).filter(options); }
+  locator(css, options) { return compileSelector(this.page, this.selectors, css, options); }
   frameLocator(selector) { return this.#add('css', selector).contentFrame(); }
   contentFrame() { return new FrameLocator(this.page, this.selectors); }
   getByRole(role, { name, exact, includeHidden } = {}) {

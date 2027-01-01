@@ -263,6 +263,66 @@ test('page.waitForResponse matches by URL, glob, RegExp and predicate and reads 
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /2 passed, 0 failed, 0 skipped/);
 });
 
+test('locator strings accept Playwright text engines and reject unsupported ones', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    test('text selector engines', async ({ page }) => {
+      await page.setContent('<button type="submit">Sign In</button><button type="button">Sign In As Guest</button>'
+        + '<p>Test Message 1</p><h1>Test Course</h1>');
+      const submit = page.locator('button[type="submit"], button:has-text("Sign In")');
+      assert.equal(await submit.count(), 2);
+      await submit.first().click();
+      await page.locator('text=Test Message 1').click();
+      await expect(page.locator('h1:text("Test Course")')).toBeVisible();
+      await expect(page.locator('text="Sign In"')).toHaveText('Sign In');
+      await expect(page.locator('button:text-is("Sign In")')).toHaveCount(1);
+      await expect(page.locator('button:has-text("Sign In")')).toHaveCount(2);
+      await expect(page.locator('button[type=submit], button[type=button]')).toHaveCount(2);
+      assert.equal(await page.locator('text=Test Course').count(), 1);
+      assert.throws(() => page.locator('xpath=//button'), /Unsupported selector engine "xpath="/);
+      assert.throws(() => page.locator('button:visible'), /Unsupported selector engine ":visible"/);
+      assert.throws(() => page.locator('button:has-text("Sign In"'), /unterminated :has-text\(\)/);
+      assert.throws(() => page.locator('div:has-text("Cart") + p'), /sibling combinator/);
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('locator selector parsing preserves quoted attributes, text semantics, combinators, escapes, and frame comma lists', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    test('selector edge cases', async ({ page }) => {
+      await page.setContent(
+        '<button type="submit">Go</button>'
+        + '<input name="email" value="a@b.com">'
+        + '<p>Hello</p><p>Hello, world</p>'
+        + '<div id="cart">Cart <button id="direct">Direct</button><div><button id="nested">Nested</button></div></div>'
+        + '<h1>Test Course</h1>'
+        + '<button>Sign In</button><p>sign in</p>'
+        + '<div id="wrap"><span id="leaf">Only Leaf</span></div>'
+        + '<div class="sm:visible">Tailwind</div>'
+        + '<iframe id="f" srcdoc="<h1>One</h1><h2>Two</h2><h3>Three</h3><button type=&quot;submit&quot;>Go</button><button>Sign In</button><a>Login</a>"></iframe>'
+      );
+      await expect(page.locator('button[type="submit"]')).toHaveText('Go');
+      await expect(page.locator("input[name='email']")).toHaveValue('a@b.com');
+      await expect(page.locator('text=Hello, world')).toHaveText('Hello, world');
+      await expect(page.locator('div:has-text("Cart") button')).toHaveCount(2);
+      await expect(page.locator('div:has-text("Cart") > button')).toHaveText('Direct');
+      await expect(page.locator('h1:text("test")')).toHaveText('Test Course');
+      await expect(page.locator('text="Sign In"')).toHaveCount(1);
+      await expect(page.locator('text="Sign In"')).toHaveText('Sign In');
+      await expect(page.locator(':text("Only Leaf")')).toHaveCount(1);
+      await expect(page.locator(':text-is("Only Leaf")')).toHaveCount(1);
+      await expect(page.locator('.sm\\\\:visible')).toHaveText('Tailwind');
+      await expect(page.frameLocator('#f').locator('h1, h2, h3')).toHaveCount(3);
+      await expect(page.frameLocator('#f').locator('button[type="submit"], button:has-text("Sign In"), a:text("Login")')).toHaveCount(3);
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
 test('implicit contentinfo and banner roles only apply outside sectioning landmarks', live, async t => {
   const path = await spec(t, `
     import { expect, test } from '@playwright/test';
