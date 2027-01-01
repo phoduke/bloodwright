@@ -62,7 +62,7 @@ class SelectorEngines {{
     }}
     this._evaluator.begin();
     try {{
-      return [...new Set(elements.flatMap(element => this._queryEngineAll(part, element)))];
+      return [...new Set(elements.flatMap(element => [...this._queryEngineAll(part, element)]))];
     }} finally {{
       this._evaluator.end();
     }}

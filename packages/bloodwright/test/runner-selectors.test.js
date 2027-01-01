@@ -102,6 +102,7 @@ test('test IDs and custom engines work as in Playwright', live, t => passesOnBot
   test.beforeAll(async () => {
     const byTag = () => ({ query: (root, tag) => root.querySelector(tag), queryAll: (root, tag) => [...root.querySelectorAll(tag)] });
     await selectors.register('tag', byTag);
+    await selectors.register('literal', '{ queryAll(root, tag) { return root.querySelectorAll(tag); } }');
     await selectors.register('main-world', { content: '({ queryAll: root => window.answer === 42 ? [...root.querySelectorAll("p")] : [] })' });
     await selectors.register('isolated', '({ queryAll: root => window.answer === undefined ? [...root.querySelectorAll("p")] : [] })', { contentScript: true });
   });
@@ -141,6 +142,7 @@ test('test IDs and custom engines work as in Playwright', live, t => passesOnBot
     assert.equal(await page.locator('tag=p').count(), 4);
     assert.equal(await page.locator('body >> tag=p >> nth=1').textContent(), '2');
     assert.equal(await page.textContent('tag=p'), '1');
+    assert.equal(await page.textContent('literal=p >> nth=1'), '2');
     assert.equal(await page.frameLocator('iframe').locator('tag=b').textContent(), '5');
     assert.equal(await page.locator('main-world=').count(), 4);
     assert.equal(await page.locator('isolated=').count(), 4);
