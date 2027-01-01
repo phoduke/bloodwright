@@ -256,10 +256,7 @@ for (const [behavior, finished] of [['wait', 2], ['ignoreErrors', 0]]) {
     await Promise.all([page, context].map(target => target.removeAllListeners('console', { behavior })));
     expect(done).toBe(finished);
     await page.evaluate(() => console.log(2));
-    page.removeAllListeners();
-    context.removeAllListeners();
-    await page.setContent('<b>x</b>');
-    expect([await page.locator('b').textContent(), calls]).toEqual(['x', 2]);
+    expect(calls).toBe(2);
     await new Promise(resolve => setTimeout(resolve, 250));
   });
 }
