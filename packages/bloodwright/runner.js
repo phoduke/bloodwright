@@ -471,8 +471,240 @@ function sameEmulationOptions(a = {}, b = {}) {
   return sameVp && a.colorScheme === b.colorScheme && a.reducedMotion === b.reducedMotion && a.timezoneId === b.timezoneId;
 }
 
-async function execute(units, options, workerIndex, shutdown, shared = false) {
+async function createRunnerContext(client, browserValue, settings, activeDownloads, {
+  ownsPage, slot, onClosed, isDisconnected,
+} = {}) {
+  const { frameId } = slot ? await slot.ready : {};
+  const { browserContextId } = slot ?? await client.send('Target.createBrowserContext', { disposeOnDetach: true });
+  const getScope = () => runtime.getStore();
+  const pages = new Set();
+  const livePages = () => [...pages].filter(page => !page.isClosed());
+  const routes = new Routes(settings.baseURL, () => Promise.all(livePages().map(page => page.routing.update())));
+  const downloads = new DownloadStore(client, browserContextId, livePages);
+  const scripts = [];
+  const grantedPermissions = new Map();
+  let granting = Promise.resolve();
+  let offline, primary, routesTouched = false;
+  let closing;
+  let requestContext;
+  let opened = 0;
+  const context = {
+    browser: () => browserValue,
+    get request() {
+      if (closing) throw new Error('Browser context is closed');
+      return requestContext ??= new APIRequestContext(settings, undefined, {
+        get: async () => (await client.send('Storage.getCookies', { browserContextId })).cookies
+          .map(cookie => ({ ...cookie, domain: cookie.domain.toLowerCase() })),
+        set: cookies => client.send('Storage.setCookies', { browserContextId, cookies }),
+        storageState: options => context.storageState(options),
+      }, () => getScope()?.signal);
+    },
+    async newPage() {
+      if (closing) throw new Error('Browser context is closed');
+      if (ownsPage && opened) throw new Error('Please use browser.newContext()');
+      const first = opened++ === 0;
+      const page = first && slot
+        ? Page.fromSession(client, slot.targetId, slot.sessionId, frameId, settings, getScope, routes,
+          slot.motionEv, slot.motionPromise, slot.isoWorld, slot.isoInstalled)
+        : await Page.create(client, browserContextId, settings, getScope, routes, ownsPage ? () => context.close() : undefined);
+      if (first) primary = page;
+      if (closing) {
+        page.dispose();
+        throw new Error('Browser context is closed');
+      }
+      pages.add(page);
+      page.context = () => context;
+      page.enableDownloads = () => {
+        activeDownloads.add(downloads);
+        return downloads.enable();
+      };
+      try {
+        await Promise.all([
+          ...scripts.map(source => page.addInitScript(source)),
+          ...(offline === undefined ? [] : [page.setOffline(offline)]),
+          page.routing.update(),
+        ]);
+      } catch (error) {
+        await page.close().catch(() => {});
+        throw error;
+      }
+      return page;
+    },
+    async setOffline(value) {
+      if (closing) throw new Error('Browser context is closed');
+      offline = Boolean(value);
+      await Promise.all(livePages().map(page => page.setOffline(offline)));
+    },
+    async grantPermissions(permissions, { origin } = {}) {
+      if (closing) throw new Error('Browser context is closed');
+      const key = origin === undefined ? undefined : new URL(origin).origin;
+      const requested = permissions.map(permission => {
+        if (!permissionTypes.has(permission)) throw new Error('Unknown permission: ' + permission);
+        return permissionTypes.get(permission);
+      });
+      const operation = granting.then(async () => {
+        const combined = [...new Set([...(grantedPermissions.get(key) ?? []), ...requested])];
+        await client.send('Browser.grantPermissions', { permissions: combined, browserContextId, origin: key });
+        grantedPermissions.set(key, combined);
+      });
+      granting = operation.catch(() => {});
+      return operation;
+    },
+    async addInitScript(script, arg) {
+      const source = await initScriptSource(script, arg);
+      if (closing) throw new Error('Browser context is closed');
+      scripts.push(source);
+      await Promise.all(livePages().map(page => page.addInitScript(source)));
+    },
+    route: (...args) => { routesTouched = true; return routes.route(...args); },
+    unroute: (...args) => { routesTouched = true; return routes.unroute(...args); },
+    unrouteAll: () => { routesTouched = true; return routes.unrouteAll(); },
+    storageState: options => saveStorageState(client, browserContextId, pages, options),
+    async clearCookies({ name, domain, path } = {}) {
+      if (closing) throw new Error('Browser context is closed');
+      if (name === undefined && domain === undefined && path === undefined) {
+        await client.send('Storage.clearCookies', { browserContextId });
+        return;
+      }
+      const matches = (filter, value) => filter === undefined
+        || (filter instanceof RegExp ? new RegExp(filter).test(value) : filter === value);
+      const { cookies } = await client.send('Storage.getCookies', { browserContextId });
+      const expired = cookies.filter(cookie => matches(name, cookie.name) && matches(domain, cookie.domain)
+        && matches(path, cookie.path)).map(({ name, value, domain, path, secure, httpOnly, sameSite, partitionKey,
+          sourceScheme, sourcePort }) => ({
+        name, value, domain, path, secure, httpOnly, sameSite, partitionKey, sourceScheme, sourcePort, expires: 0,
+      }));
+      if (expired.length) await client.send('Storage.setCookies', { browserContextId, cookies: expired });
+    },
+    close() {
+      return closing ??= (async () => {
+        await requestContext?.dispose();
+        for (const page of pages) page.dispose();
+        try {
+        if (!isDisconnected?.()) await client.send('Target.disposeBrowserContext', { browserContextId });
+      }
+        finally {
+          activeDownloads.delete(downloads);
+          try { await downloads.close(); }
+        finally { onClosed?.(context); }
+        }
+        checkErrors([...pages].flatMap(page => page.routing.errors));
+      })();
+    },
+  };
+  if (settings.storageState !== undefined) {
+    try {
+      await applyStorageState(client, browserContextId,
+        () => Page.create(client, browserContextId, settings, getScope), settings.storageState);
+    }
+    catch (error) {
+      await context.close().catch(() => {});
+      throw error;
+    }
+  }
+  return { context, browserContextId, client, getPrimary: () => primary,
+    canRecycle: () => !closing && opened === 1 && !requestContext && !routesTouched && !scripts.length && !grantedPermissions.size && offline === undefined
+      && Boolean(primary?.isRecyclable()) && primary.routing.errors.length === 0 };
+}
+
+function createBrowser(createContext) {
+  return {
+    newContext: pageOptions => createContext(pageOptions, false),
+    async newPage(pageOptions) {
+      const context = await createContext(pageOptions, true);
+      try { return await context.newPage(); }
+      catch (error) {
+        await context.close().catch(() => {});
+        throw error;
+      }
+    },
+  };
+}
+
+const attachments = new AsyncLocalStorage();
+
+export const chromium = {
+  async connectOverCDP(endpoint, options = {}) {
+    if (typeof endpoint !== 'string' || !endpoint.trim()) throw new TypeError('Expected a CDP endpoint URL string');
+    if (options === null || typeof options !== 'object' || Array.isArray(options)
+      || Reflect.ownKeys(options).some(key => key !== 'timeout')) {
+      throw new TypeError('Unsupported CDP connection option. Only timeout is supported');
+    }
+    const timeout = operationTimeout(options.timeout);
+    if (!timeout) throw new TypeError('CDP connection timeout must be greater than zero');
+    const worker = attachments.getStore();
+    const baseTimeout = worker?.timeout === undefined ? 30_000 : worker.timeout && Math.max(worker.timeout, 30_000);
+    const clientTimeout = baseTimeout && Math.max(baseTimeout, timeout);
+    const deadline = AbortSignal.timeout(timeout);
+    const signal = AbortSignal.any([deadline, runtime.getStore()?.signal, worker?.controller.signal].filter(Boolean));
+    let client;
+    let probing = false;
+    const abort = () => { void client.close(); };
+    try {
+      client = await launchDirect({ cdpUrl: endpoint, timeout: clientTimeout }, signal);
+      signal.throwIfAborted();
+      signal.addEventListener('abort', abort, { once: true });
+      probing = true;
+      await client.send('Target.getBrowserContexts');
+      signal.throwIfAborted();
+    } catch (error) {
+      await client?.close();
+      if (deadline.aborted) throw new Error('CDP connection timed out after ' + timeout + ' ms');
+      signal.throwIfAborted();
+      if (probing) throw new Error('CDP endpoint did not respond as a browser-level connection');
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', abort);
+    }
+    return attachedBrowser(client, baseTimeout, worker?.browsers);
+  },
+};
+
+function attachedBrowser(client, timeout, workerBrowsers) {
+  const contexts = new Set();
+  const downloads = new Set();
+  let disconnected = false;
+  let closing;
+  const browser = createBrowser(async (pageOptions, ownsPage) => {
+    if (closing) throw new Error('CDP browser connection is closed');
+    const { context } = await createRunnerContext(client, browser, {
+      timeout, ...runtime.getStore()?.pageOptions, ...pageOptions,
+    }, downloads, {
+      ownsPage, onClosed: context => contexts.delete(context), isDisconnected: () => disconnected,
+    });
+    if (closing) {
+      await context.close().catch(() => {});
+      throw new Error('CDP browser connection is closed');
+    }
+    contexts.add(context);
+    return context;
+  });
+  browser.close = () => closing ??= (async () => {
+    try {
+      const results = await Promise.allSettled([...contexts].map(context => context.close()));
+      checkErrors(results.filter(result => result.status === 'rejected').map(result => result.reason));
+    } finally {
+      await client.close();
+      workerBrowsers?.delete(browser);
+    }
+  })();
+  client.once('disconnect', () => {
+    disconnected = true;
+    void browser.close().catch(() => {});
+  });
+  workerBrowsers?.add(browser);
+  return browser;
+}
+
+function execute(units, options, workerIndex, shutdown, shared = false) {
+  const controller = new AbortController();
+  const browsers = new Set();
+  return attachments.run({ controller, browsers, timeout: options.timeout }, () => executeWorker(units, options, workerIndex, shutdown, shared));
+}
+
+async function executeWorker(units, options, workerIndex, shutdown, shared) {
   const results = [];
+  const attached = attachments.getStore();
   const { timeout, retries = 0 } = options;
   const browsers = new Map();
   const browserFixtures = new Map();
@@ -498,155 +730,20 @@ async function execute(units, options, workerIndex, shutdown, shared = false) {
       const createContext = (pageOptions, ownsPage) => newContext(browser, headless, {
         ...options.use, ...runtime.getStore()?.pageOptions, ...pageOptions,
       }, { ownsPage }).then(result => result.context);
-      const browser = {
-        newContext: pageOptions => createContext(pageOptions, false),
-        async newPage(pageOptions) {
-          const context = await createContext(pageOptions, true);
-          try { return await context.newPage(); }
-          catch (error) {
-            await context.close().catch(() => {});
-            throw error;
-          }
-        },
-      };
+      const browser = createBrowser(createContext);
       browserFixtures.set(headless, browser);
     }
     return browserFixtures.get(headless);
   }
-  async function newContext(browserValue, headless, pageOptions, { ownsPage, slot } = {}) {
+  async function newContext(browser, headless, pageOptions, contextOptions) {
     const client = await getBrowser(headless);
-    const { frameId } = slot ? await slot.ready : {};
-    const { browserContextId } = slot ?? await client.send('Target.createBrowserContext', { disposeOnDetach: true });
     const settings = { timeout, engine: options.engine, executablePath: options.executablePath, ...pageOptions };
-    const getScope = () => runtime.getStore();
-    const pages = new Set();
-    const livePages = () => [...pages].filter(page => !page.isClosed());
-    const routes = new Routes(pageOptions.baseURL, () => Promise.all(livePages().map(page => page.routing.update())));
-    const downloads = new DownloadStore(client, browserContextId, livePages);
-    const scripts = [];
-    const grantedPermissions = new Map();
-    let granting = Promise.resolve();
-    let offline, primary, routesTouched = false;
-    let closing;
-    let requestContext;
-    let opened = 0;
-    const context = {
-      browser: () => browserValue,
-      get request() {
-        if (closing) throw new Error('Browser context is closed');
-        return requestContext ??= new APIRequestContext(settings, undefined, {
-          get: async () => (await client.send('Storage.getCookies', { browserContextId })).cookies
-            .map(cookie => ({ ...cookie, domain: cookie.domain.toLowerCase() })),
-          set: cookies => client.send('Storage.setCookies', { browserContextId, cookies }),
-          storageState: options => context.storageState(options),
-        }, () => getScope()?.signal);
-      },
-      async newPage() {
-        if (closing) throw new Error('Browser context is closed');
-        if (ownsPage && opened) throw new Error('Please use browser.newContext()');
-        const first = opened++ === 0;
-        const page = first && slot
-          ? Page.fromSession(client, slot.targetId, slot.sessionId, frameId, settings, getScope, routes,
-            slot.motionEv, slot.motionPromise, slot.isoWorld, slot.isoInstalled)
-          : await Page.create(client, browserContextId, settings, getScope, routes, ownsPage ? () => context.close() : undefined);
-        if (first) primary = page;
-        if (closing) {
-          page.dispose();
-          throw new Error('Browser context is closed');
-        }
-        pages.add(page);
-        page.context = () => context;
-        page.enableDownloads = () => {
-          activeDownloads.add(downloads);
-          return downloads.enable();
-        };
-        try {
-          await Promise.all([
-            ...scripts.map(source => page.addInitScript(source)),
-            ...(offline === undefined ? [] : [page.setOffline(offline)]),
-            page.routing.update(),
-          ]);
-        } catch (error) {
-          await page.close().catch(() => {});
-          throw error;
-        }
-        return page;
-      },
-      async setOffline(value) {
-        if (closing) throw new Error('Browser context is closed');
-        offline = Boolean(value);
-        await Promise.all(livePages().map(page => page.setOffline(offline)));
-      },
-      async grantPermissions(permissions, { origin } = {}) {
-        if (closing) throw new Error('Browser context is closed');
-        const key = origin === undefined ? undefined : new URL(origin).origin;
-        const requested = permissions.map(permission => {
-          if (!permissionTypes.has(permission)) throw new Error('Unknown permission: ' + permission);
-          return permissionTypes.get(permission);
-        });
-        const operation = granting.then(async () => {
-          const combined = [...new Set([...(grantedPermissions.get(key) ?? []), ...requested])];
-          await client.send('Browser.grantPermissions', { permissions: combined, browserContextId, origin: key });
-          grantedPermissions.set(key, combined);
-        });
-        granting = operation.catch(() => {});
-        return operation;
-      },
-      async addInitScript(script, arg) {
-        const source = await initScriptSource(script, arg);
-        if (closing) throw new Error('Browser context is closed');
-        scripts.push(source);
-        await Promise.all(livePages().map(page => page.addInitScript(source)));
-      },
-      route: (...args) => { routesTouched = true; return routes.route(...args); },
-      unroute: (...args) => { routesTouched = true; return routes.unroute(...args); },
-      unrouteAll: () => { routesTouched = true; return routes.unrouteAll(); },
-      storageState: options => saveStorageState(client, browserContextId, pages, options),
-      async clearCookies({ name, domain, path } = {}) {
-        if (closing) throw new Error('Browser context is closed');
-        if (name === undefined && domain === undefined && path === undefined) {
-          await client.send('Storage.clearCookies', { browserContextId });
-          return;
-        }
-        const matches = (filter, value) => filter === undefined
-          || (filter instanceof RegExp ? new RegExp(filter).test(value) : filter === value);
-        const { cookies } = await client.send('Storage.getCookies', { browserContextId });
-        const expired = cookies.filter(cookie => matches(name, cookie.name) && matches(domain, cookie.domain)
-          && matches(path, cookie.path)).map(({ name, value, domain, path, secure, httpOnly, sameSite, partitionKey,
-            sourceScheme, sourcePort }) => ({
-          name, value, domain, path, secure, httpOnly, sameSite, partitionKey, sourceScheme, sourcePort, expires: 0,
-        }));
-        if (expired.length) await client.send('Storage.setCookies', { browserContextId, cookies: expired });
-      },
-      close() {
-        return closing ??= (async () => {
-          await requestContext?.dispose();
-          for (const page of pages) page.dispose();
-          try { await client.send('Target.disposeBrowserContext', { browserContextId }); }
-          finally {
-            activeDownloads.delete(downloads);
-            await downloads.close();
-          }
-          checkErrors([...pages].flatMap(page => page.routing.errors));
-        })();
-      },
-    };
-    if (pageOptions.storageState !== undefined) {
-      try {
-        await applyStorageState(client, browserContextId,
-          () => Page.create(client, browserContextId, settings, getScope), pageOptions.storageState);
-      }
-      catch (error) {
-        await context.close().catch(() => {});
-        throw error;
-      }
-    }
-    return { context, browserContextId, client, headless, getPrimary: () => primary,
-      canRecycle: () => !closing && opened === 1 && !requestContext && !routesTouched && !scripts.length && !grantedPermissions.size && offline === undefined
-        && Boolean(primary?.isRecyclable()) && primary.routing.errors.length === 0 };
+    return { ...await createRunnerContext(client, browser, settings, activeDownloads, contextOptions), headless };
   }
   let closeError;
   const closeBrowser = async () => {
+    attached.controller.abort();
+    const detached = Promise.allSettled([...attached.browsers].map(browser => browser.close()));
     const slot = recycled;
     recycled = null;
     await disposeRecycled(slot);
@@ -658,7 +755,7 @@ async function execute(units, options, workerIndex, shutdown, shared = false) {
     }));
     const cleaned = await Promise.allSettled([...activeDownloads].map(downloads => downloads.close()));
     activeDownloads.clear();
-    checkErrors([...closed, ...cleaned].filter(result => result.status === 'rejected').map(result => result.reason));
+    checkErrors([...closed, ...cleaned, ...await detached].filter(result => result.status === 'rejected').map(result => result.reason));
   };
   shutdown.cleanups.push(closeBrowser);
   const workerCache = new Map();

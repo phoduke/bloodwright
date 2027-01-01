@@ -8,7 +8,7 @@ import { createMcpServer, startMcpServer, type McpOptions } from 'bloodwright-co
 import { findNativeBinary, getNativePlatform, NATIVE_PLATFORMS, spawnNativeBinary } from 'bloodwright-core/native';
 import { BrowserPool, reapZombieProfiles, type BrowserLeaseIds, type BrowserPoolOptions, type PoolStatus } from 'bloodwright-core/pool';
 import { defineConfig, expect as fastExpect, request as runnerRequest, runTests, test as fastTest, type APIRequestContext, type Clock, type Page, type Response, type StorageState, type TestInfo } from 'bloodwright-core/runner';
-import { devices as runnerDevices, type APIResponse, type DeviceDescriptor, type FrameLocator, type RouteFetchOptions, type RouteFulfillOptions } from 'bloodwright-core/runner';
+import { chromium as runnerChromium, devices as runnerDevices, type APIResponse, type AttachedBrowser, type DeviceDescriptor, type FrameLocator, type RouteFetchOptions, type RouteFulfillOptions } from 'bloodwright-core/runner';
 import { ActionError, SessionManager, type ActionStatus, type SessionSnapshot } from 'bloodwright-core/session';
 import { diffSnapshots, formatAriaTree, parseRef } from 'bloodwright-core/snapshot';
 
@@ -147,6 +147,20 @@ export async function checkRunner(paths: string[]): Promise<number> {
 }
 
 const desktop: DeviceDescriptor = runnerDevices['Desktop Chrome'];
+
+const attachedTest = fastTest.extend<{}, { browser: AttachedBrowser }>({
+  browser: [async ({}, use) => {
+    const browser = await runnerChromium.connectOverCDP('http://127.0.0.1:9222', { timeout: 1000 });
+    try { await use(browser); }
+    finally { await browser.close(); }
+  }, { scope: 'worker' }],
+});
+attachedTest('attached browser fixture', async ({ browser, page, context }) => {
+  const attachedPage: Page = await browser.newPage();
+  await attachedPage.close();
+  await page.setContent('<h1>hi</h1>');
+  await context.close();
+});
 export const deviceProject = defineConfig({ projects: [{ name: 'chromium', use: { ...desktop } }] });
 
 export const runnerConfig = defineConfig({

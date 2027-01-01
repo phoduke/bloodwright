@@ -422,6 +422,14 @@ export interface Browser {
   newContext(options?: Omit<RunnerUseOptions, 'headless'>): Promise<BrowserContext>;
   newPage(options?: Omit<RunnerUseOptions, 'headless'>): Promise<Page>;
 }
+export interface AttachedBrowser extends Browser {
+  /** Closes owned contexts and detaches from the external browser. */
+  close(): Promise<void>;
+}
+export const chromium: {
+  /** Attaches to an explicit HTTP(S) discovery URL or browser-level WS(S) endpoint. */
+  connectOverCDP(endpoint: string, options?: { timeout?: number }): Promise<AttachedBrowser>;
+};
 export interface BrowserContext extends Routing {
   readonly request: APIRequestContext;
   browser(): Browser;

@@ -159,6 +159,34 @@ The supported subset includes:
 
 With `--workers` above 1, `--share-browser` runs every worker against one browser process instead of one each. Workers still give every test its own BrowserContext, and reach the browser through the runner's private CDP pipe, so no debugging port opens. A browser crash then fails the tests of every worker.
 
+### Use an existing Chromium CDP browser
+
+Override the worker-scoped `browser` fixture to attach the lightweight runner to a trusted CDP browser you started separately:
+
+```ts
+import { chromium, test as base } from '@playwright/test';
+
+export const test = base.extend({
+  browser: [async ({}, use) => {
+    const endpoint = process.env.BLOOD_BROWSER_CDP_URL;
+    if (!endpoint) throw new Error('Set BLOOD_BROWSER_CDP_URL');
+    const browser = await chromium.connectOverCDP(endpoint, { timeout: 5000 });
+    try {
+      await use(browser);
+    } finally {
+      await browser.close();
+    }
+  }, { scope: 'worker' }],
+});
+export { expect } from '@playwright/test';
+```
+
+The default `context` and `page` fixtures use the override and create an isolated context for each test. Each worker has its own connection. `browser.close()` closes contexts made through that connection and detaches. The external process and any unrelated pages or contexts keep running. The runner also detaches its worker's attachments during cleanup, including when fixture setup or teardown throws.
+
+Pass a browser-level `ws:` or `wss:` URL, or an `http:` or `https:` discovery URL for `/json/version` on the same host and port. Discovery rejects redirects. The optional timeout must be a positive integer in milliseconds and defaults to 30,000. A failed attachment fails the fixture without falling back to a local launch. URL user information and fragments are rejected.
+
+The lightweight export supports `chromium.connectOverCDP(endpoint, { timeout })`. It exposes `newContext()`, `newPage()`, and `close()` on the returned browser. For explicit lightweight types, import `chromium`, `test`, and `type AttachedBrowser` from `bloodwright-core/runner` and use `base.extend<{}, { browser: AttachedBrowser }>(...)`. This API excludes custom connection headers, Playwright protocol connections, Firefox, WebKit, and pre-existing context enumeration. Spec import errors still fail collection for the run.
+
 Pass `--grep <pattern>` (`-g`) to run only tests whose describe and test titles match. A plain pattern is a case-insensitive regular expression; `/pattern/flags` uses the given flags. Pass `--durations` to print every result with its duration.
 
 The runner looks for `playwright.config.{ts,mts,js,mjs,cjs}` in the current directory. Pass `--config <path>` (`-c`) to use a different file or directory. A config can use `defineConfig` from `@playwright/test` or `bloodwright-core/runner`. Supported options are `testDir`, `testMatch`, `testIgnore`, `timeout`, `expect.timeout`, `workers` (number or percentage), `retries`, `grep`, `grepInvert`, `forbidOnly`, `fullyParallel`, `use`, `webServer`, and `projects`. Use `--project <name>` to select a project (repeat it to select multiple projects). Project and test-level `use` settings override the top-level defaults; explicit CLI launch flags take precedence.
