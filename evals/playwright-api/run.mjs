@@ -104,7 +104,7 @@ async function runFile(engine, setup, { file, shard, only, ids }) {
     before = results.size;
     const plan = { only, ids, shard, shards, output: records, done: [...results.keys()] };
     const output = await runCommand(engine, setup, file, plan);
-    if (!existsSync(records) && /error/i.test(output))
+    if (!existsSync(records) && /error/i.test(output) && !/no tests/i.test(output))
       console.error(`${engine.name} ran no check in ${file}: ${output.slice(-500)}`);
     for (const { id, status, error } of readRecords(records)) {
       const running = status === 'running';

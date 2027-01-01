@@ -497,7 +497,8 @@ for (const [e, go] of Object.entries(ev))
       if (e === 'dialog') a.accept();
     });
     await go(p, S);
-    for (let i = 0; i < 30 && !n; i++) await new Promise((r) => setTimeout(r, 50));
+    // A renderer crash can take seconds to report on a CI machine that writes core dumps.
+    for (let i = 0; i < 120 && !n; i++) await new Promise((r) => setTimeout(r, 50));
     assert(n >= 1, 'no event');
   });
 Q('once', async ({ page }) => {
