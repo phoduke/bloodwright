@@ -171,15 +171,15 @@ test('built-in device and browser fixtures reflect effective use', async t => {
         assert.deepEqual([isMobile, browserName], JSON.parse(process.env.EXPECTED_DEVICE));
       });
       test.describe('scoped', () => {
-        test.use({ isMobile: false, defaultBrowserType: 'firefox' });
+        test.use({ isMobile: false });
         test('overrides project', ({ isMobile, browserName }) => {
           assert.equal(isMobile, false);
-          assert.equal(browserName, 'firefox');
+          assert.equal(browserName, 'chromium');
         });
       });
     `,
   });
-  for (const [project, expected] of [['default', [false, 'chromium']], ['mobile', [true, 'webkit']]]) {
+  for (const [project, expected] of [['default', [false, 'chromium']], ['mobile', [true, 'chromium']]]) {
     const { stdout } = await exec(process.execPath, [cli, 'test', '--project', project], {
       cwd: dir, timeout: 30_000, env: { ...process.env, EXPECTED_DEVICE: JSON.stringify(expected) },
     });

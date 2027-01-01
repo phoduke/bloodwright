@@ -437,6 +437,11 @@ export interface RunnerUseOptions {
   geolocation?: Geolocation;
   permissions?: readonly string[];
   userAgent?: string;
+  locale?: string;
+  offline?: boolean;
+  deviceScaleFactor?: number;
+  hasTouch?: boolean;
+  screen?: { width: number; height: number };
   defaultBrowserType?: DeviceDescriptor['defaultBrowserType'];
   baseURL?: string;
   colorScheme?: ColorScheme;

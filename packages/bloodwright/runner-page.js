@@ -1714,9 +1714,7 @@ export class Page extends DirectPage {
       const viewport = options.viewport === undefined ? { width: 1280, height: 720 } : options.viewport;
       page.#viewport = viewport && { width: viewport.width, height: viewport.height };
       const commands = [['Runtime.enable', {}], ['Emulation.setFocusEmulationEnabled', { enabled: true }]];
-      if (viewport) commands.push(['Emulation.setDeviceMetricsOverride', {
-        ...viewport, deviceScaleFactor: 1, mobile: false,
-      }]);
+      if (viewport) commands.push(['Emulation.setDeviceMetricsOverride', page.metrics(viewport)]);
       const { colorScheme, reducedMotion } = options;
       if (colorScheme !== undefined || reducedMotion !== undefined) {
         if (colorScheme !== undefined) page.media.colorScheme = colorScheme;
@@ -2071,17 +2069,30 @@ export class Page extends DirectPage {
   async setViewportSize({ width, height }) {
     this.#tainted = true;
     this.#viewport = { width, height };
-    await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+    await this.send('Emulation.setDeviceMetricsOverride', this.metrics({ width, height }));
   }
 
   async addInitScript(script, arg) {
     await this.#addInitScript(await initScriptSource(script, arg));
   }
 
+  metrics({ width, height }) {
+    const { deviceScaleFactor = 1, isMobile, screen = { width, height } } = this.options;
+    const landscape = width > height;
+    return {
+      width, height, deviceScaleFactor, mobile: Boolean(isMobile), screenWidth: screen.width, screenHeight: screen.height,
+      screenOrientation: isMobile && !landscape ? { angle: 0, type: 'portraitPrimary' } : { angle: isMobile ? 90 : 0, type: 'landscapePrimary' },
+    };
+  }
+
   frameCommands() {
-    const { userAgent, isMobile, javaScriptEnabled } = this.options;
+    const { userAgent, locale, isMobile, hasTouch, ignoreHTTPSErrors, javaScriptEnabled } = this.options;
     return [
-      ...(userAgent === undefined ? [] : [['Emulation.setUserAgentOverride', { userAgent, userAgentMetadata: userAgentMetadata(userAgent, isMobile) }]]),
+      ...(userAgent === undefined && !locale ? [] : [['Emulation.setUserAgentOverride',
+        { userAgent: userAgent ?? '', acceptLanguage: locale, userAgentMetadata: userAgentMetadata(userAgent, isMobile) }]]),
+      ...(locale ? [['Emulation.setLocaleOverride', { locale }]] : []),
+      ...(hasTouch ? [['Emulation.setTouchEmulationEnabled', { enabled: true }]] : []),
+      ...(ignoreHTTPSErrors ? [['Security.setIgnoreCertificateErrors', { ignore: true }]] : []),
       ...(javaScriptEnabled === false ? [['Emulation.setScriptExecutionDisabled', { value: true }]] : []),
       ...(this.#geolocation ? [['Emulation.setGeolocationOverride', this.#geolocation]] : []),
     ];
