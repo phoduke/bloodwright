@@ -450,6 +450,11 @@ export interface RunnerUseOptions {
   geolocation?: Geolocation;
   permissions?: readonly string[];
   userAgent?: string;
+  locale?: string;
+  offline?: boolean;
+  deviceScaleFactor?: number;
+  hasTouch?: boolean;
+  screen?: { width: number; height: number };
   defaultBrowserType?: DeviceDescriptor['defaultBrowserType'];
   baseURL?: string;
   colorScheme?: ColorScheme;
@@ -458,6 +463,8 @@ export interface RunnerUseOptions {
   headless?: boolean;
   extraHTTPHeaders?: Record<string, string>;
   ignoreHTTPSErrors?: boolean;
+  httpCredentials?: HTTPCredentials | HTTPCredentials[];
+  navigationTimeout?: number;
   /** Makes selector-based page methods throw when more than one element matches. */
   strictSelectors?: boolean;
 }
