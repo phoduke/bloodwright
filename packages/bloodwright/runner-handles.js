@@ -3,7 +3,7 @@ import { poll, within } from './runner-page.js';
 import { operationTimeout } from './launcher.js';
 import { TimeoutError } from './runner-events.js';
 
-export const lostContext = /Cannot find context|Could not find object with given id|Execution context was destroyed|Inspected target navigated or closed|Promise was collected/;
+const lostContext = /Cannot find context|Could not find object with given id|Execution context was destroyed|Inspected target navigated or closed|Promise was collected/;
 
 export function thrown({ exception, text }) {
   return new Error(exception?.description ?? (exception && 'value' in exception ? String(exception.value) : text));

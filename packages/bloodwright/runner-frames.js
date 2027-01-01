@@ -3,7 +3,7 @@ export function hasFrameSelector(selectors) {
 }
 
 function isTransientFrameError(error) {
-  return /Could not find object with given id|Cannot find context with|Execution context was destroyed|Inspected target navigated or closed|No frame for given id|Frame with the given id|Ref frame is no longer attached|Session with given id not found|Target closed/i.test(error?.message ?? '');
+  return /Could not find object with given id|Cannot find context with|Execution context was destroyed|No frame for given id|Frame with the given id|Ref frame is no longer attached|Session with given id not found|Target closed/i.test(error?.message ?? '');
 }
 
 function emptyResult(operation, returnByValue) {

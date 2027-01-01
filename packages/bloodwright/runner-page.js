@@ -14,7 +14,7 @@ import { globUrlMatcher, PageRoutes } from './runner-route.js';
 import { userAgentMetadata } from './runner-emulation.js';
 import { Clock } from './runner-clock.js';
 import { hasFrameSelector, inspectAcrossFrames } from './runner-frames.js';
-import { createHandle, elementHandles, Frame, lostContext, thrown } from './runner-handles.js';
+import { createHandle, elementHandles, Frame, thrown } from './runner-handles.js';
 import { argumentSource, encodeArgument, functionSource, remoteValue } from './runner-serialize.js';
 
 function buildMotionTrackerSource(ev) {
@@ -286,6 +286,25 @@ export async function within(promise, ms, signal) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
   }
+}
+
+// As in Playwright, a trial hover moves the mouse but keeps the page from seeing `mousemove`.
+function hideNextMouseMove(el) {
+  const win = el.ownerDocument.defaultView;
+  win.addEventListener('mousemove', function hide(event) {
+    if (!event.isTrusted) return;
+    win.removeEventListener('mousemove', hide, true);
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
+}
+
+const contextLost = /Could not find object with given id|Cannot find context with|context was destroyed|navigated or closed|No node found for given backend id|Document is not active/i;
+
+/** Resolves with undefined when a navigation replaces the document that the probe was reading. */
+async function unlessNavigated(probe) {
+  try { return await probe(); }
+  catch (error) { if (!contextLost.test(error.message)) throw error; }
 }
 
 // `strict` fails a probe that has not passed by the deadline, for probes that run user code.
@@ -1531,7 +1550,7 @@ export class Page extends DirectPage {
     });
     this.on('frameprotocol', (method, params) => this.#trackFrames(method, params));
     Object.assign(this.keyboard, {
-      insertText: text => this.send('Input.insertText', { text }),
+      insertText: text => this.#insertText(text),
       type: async (text, { delay: pause = 0, signal = this.signal } = {}) => {
         for (const char of text) {
           signal?.throwIfAborted();
@@ -1601,6 +1620,17 @@ export class Page extends DirectPage {
   createMainFrame() { return new Frame(this); }
   frames() { return [this.mainFrame(), ...this.#childFrames.values()]; }
   evaluateHandle(expression, arg) { return this.mainFrame().evaluateHandle(expression, arg); }
+
+  // Chrome never answers when a navigation to another process replaces the document that was getting the text.
+  async #insertText(text) {
+    const { promise: navigated, resolve } = Promise.withResolvers();
+    const onProtocol = (method, params) => {
+      if (method === 'Page.frameNavigated' && !params.frame.parentId) resolve();
+    };
+    this.on('protocol', onProtocol);
+    try { await Promise.race([this.send('Input.insertText', { text }), navigated]); }
+    finally { this.off('protocol', onProtocol); }
+  }
 
   get clock() { return this.#clock; }
   get signal() { return this.getScope()?.signal; }
@@ -1926,7 +1956,18 @@ export class Page extends DirectPage {
     return this.#frameContexts.get(key);
   }
 
-  async inspect(args, { returnByValue = true, userGesture = true } = {}) {
+  // One-shot reads have no retry loop of their own, and a redirect can replace several documents in a row.
+  async inspect(args, options) {
+    for (let attempt = 1; ; attempt++) {
+      try { return await this.#inspect(args, options); }
+      catch (error) {
+        if (attempt === 10 || this.isClosed() || !contextLost.test(error.message)) throw error;
+        await delay(attempt, undefined, { signal: this.signal });
+      }
+    }
+  }
+
+  async #inspect(args, { returnByValue = true, userGesture = true } = {}) {
     const payload = this.#motionPromise ? { ...args, motionEv: this.#motionEv } : args;
     if (hasFrameSelector(args.selectors)) {
       return inspectAcrossFrames(this, payload, { returnByValue, userGesture }, { inspectSource, decode: remoteValue, thrown });
@@ -1946,7 +1987,7 @@ export class Page extends DirectPage {
           });
         } catch (error) {
           if (this.#isoContextId === contextId) this.#isoContextId = undefined;
-          if (!attempt && lostContext.test(error.message)) {
+          if (!attempt && contextLost.test(error.message)) {
             continue;
           }
           throw error;
@@ -1976,7 +2017,7 @@ export class Page extends DirectPage {
         });
       } catch (error) {
         if (this.#inspector === inspector) this.#inspector = undefined;
-        if (attempt || !lostContext.test(error.message)) {
+        if (attempt || !contextLost.test(error.message)) {
           throw error;
         }
         continue;
@@ -2166,11 +2207,7 @@ export class Page extends DirectPage {
       if (!['load', 'domcontentloaded', 'networkidle'].includes(state)) throw new TypeError('Unknown load state: ' + state);
       if (state === 'networkidle') await this.#ensureNetwork();
       await poll(async () => {
-        let ready;
-        try { ready = await this.evaluate('document.readyState'); }
-        catch (error) {
-          if (!/context was destroyed|Cannot find context|navigated or closed/i.test(error.message)) throw error;
-        }
+        const ready = await unlessNavigated(() => this.evaluate('document.readyState'));
         if (state === 'load') return ready === 'complete' || undefined;
         if (state === 'domcontentloaded') return (this.#domContentLoaded || ready === 'complete') || undefined;
         if (ready !== 'complete') return;
@@ -2342,7 +2379,7 @@ export class Locator {
 
   #retry(probe, timeout, step) {
     return poll(async remaining => {
-      const state = this.#unique(await probe(remaining));
+      const state = this.#unique(await unlessNavigated(() => probe(remaining)) ?? { reason: 'page navigated' });
       step.reason = state.reason ?? (state.count === 0 ? 'element not found' : undefined);
       return step.reason === undefined ? state : undefined;
     }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + (step.reason ?? 'the page did not respond'), this.page.signal);
@@ -2353,15 +2390,16 @@ export class Locator {
   }
 
   async #click(operation, value, { timeout = this.page.options.timeout, delay: hold = 0, clickCount = 1, button = 'left',
-    modifiers, position } = {}, step) {
+    modifiers, position, trial = false } = {}, step) {
     const mask = modifiers === undefined ? this.page.modifiers : modifierMask(modifiers);
     const deadline = hold && timeout ? performance.now() + timeout : Infinity;
     const hit = await this.#retry(async remaining => {
       const state = await this.inspect(operation, value, { position, remaining: Number.isFinite(remaining) ? remaining : undefined });
       if (!state.point) return state;
-      if (state.fastPipeline && operation !== 'hover' && hold === 0 && (clickCount === 1 || clickCount === 2)) {
+      if (state.fastPipeline && !trial && operation !== 'hover' && hold === 0 && (clickCount === 1 || clickCount === 2)) {
         return state;
       }
+      if (trial && operation === 'hover') await this.evaluate(hideNextMouseMove, undefined, { timeout: Number.isFinite(remaining) ? Math.max(1, Math.ceil(remaining)) : 0 });
       await this.page.mouse.move(state.point.x, state.point.y, { modifiers: mask });
       const moved = await this.inspect(operation, value, {
         previous: state,
@@ -2370,7 +2408,7 @@ export class Locator {
       return operation === 'hover' && moved.count === 0 ? state : moved;
     }, timeout, step);
     const { point, fastPipeline } = hit;
-    if (!point || operation === 'hover') return;
+    if (!point || trial || operation === 'hover') return;
     const { mouse } = this.page;
     if (fastPipeline && hold === 0 && (clickCount === 1 || clickCount === 2)) {
       await mouse.click(point.x, point.y, { button, clickCount, fastPipeline: true, modifiers: mask });
@@ -2519,7 +2557,7 @@ export class Locator {
       if (typeof value !== 'string') throw new TypeError('Locator.fill expects a string');
       const state = await this.#find('fill', value, options, step);
       if (state.assigned) return;
-      if (value) await this.page.send('Input.insertText', { text: value });
+      if (value) await this.page.keyboard.insertText(value);
       else await this.page.press('Backspace');
     });
   }
@@ -2567,6 +2605,7 @@ export class Locator {
   #check(checked, options) {
     return this.#step(checked ? 'check' : 'uncheck', async step => {
       await this.#click('check', checked, options, step);
+      if (options?.trial) return;
       if ((await this.#find('read', undefined, { ...options, readKey: 'checked' }, step)).checked !== checked) {
         throw new Error('Click did not change the checked state');
       }
@@ -2650,7 +2689,7 @@ function bindWebMatchers(actual, negated, defaultTimeout) {
   function retry(name, expected, timeout, probe) {
     const scope = page.getScope();
     return page.trackStep('expect(' + (locator ? 'locator' : 'page') + ').' + name + '()', () => poll(async () => {
-      const pass = await probe();
+      const pass = await unlessNavigated(probe);
       return pass !== undefined && Boolean(pass) !== negated || undefined;
     }, timeout ?? defaultTimeout, message(name, expected), scope?.signal).catch(error => {
       if (!scope?.finished) throw error;
