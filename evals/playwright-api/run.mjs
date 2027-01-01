@@ -231,7 +231,8 @@ function createEngines({ work, browser }, target) {
     bloodwright: {
       name: 'bloodwright',
       command: [join(target, 'cli.js'), 'test'],
-      browserArguments: ['--executable-path', browser],
+      // Playwright starts Chromium without its sandbox by default, so both engines do here.
+      browserArguments: ['--executable-path', browser, '--no-sandbox'],
       launchOptions: { args },
     },
   };
