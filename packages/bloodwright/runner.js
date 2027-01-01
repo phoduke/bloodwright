@@ -488,7 +488,7 @@ function sameEmulationOptions(a = {}, b = {}) {
   const va = a.viewport, vb = b.viewport;
   const sameVp = (va === vb) || (Boolean(va && vb) && va.width === vb.width && va.height === vb.height);
   return sameVp && a.colorScheme === b.colorScheme && a.reducedMotion === b.reducedMotion && a.timezoneId === b.timezoneId
-    && a.userAgent === b.userAgent;
+    && a.userAgent === b.userAgent && Boolean(a.isMobile) === Boolean(b.isMobile);
 }
 
 async function createRunnerContext(client, browserValue, settings, activeDownloads, {

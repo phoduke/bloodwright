@@ -11,6 +11,7 @@ import { operationTimeout } from './launcher.js';
 import { matchesAriaSnapshot, parseAriaSnapshot } from './runner-aria.js';
 import { globUrlMatcher, PageRoutes } from './runner-route.js';
 import { assertions } from './runner-config.js';
+import { userAgentMetadata } from './runner-emulation.js';
 import { Clock } from './runner-clock.js';
 import { hasFrameSelector, inspectAcrossFrames } from './runner-frames.js';
 
@@ -1944,9 +1945,9 @@ export class Page extends DirectPage {
   }
 
   frameCommands() {
-    const { userAgent, javaScriptEnabled } = this.options;
+    const { userAgent, isMobile, javaScriptEnabled } = this.options;
     return [
-      ...(userAgent === undefined ? [] : [['Emulation.setUserAgentOverride', { userAgent }]]),
+      ...(userAgent === undefined ? [] : [['Emulation.setUserAgentOverride', { userAgent, userAgentMetadata: userAgentMetadata(userAgent, isMobile) }]]),
       ...(javaScriptEnabled === false ? [['Emulation.setScriptExecutionDisabled', { value: true }]] : []),
       ...(this.#geolocation ? [['Emulation.setGeolocationOverride', this.#geolocation]] : []),
     ];

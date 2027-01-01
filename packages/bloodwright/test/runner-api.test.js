@@ -1236,6 +1236,12 @@ test('geolocation, permissions, userAgent and javaScriptEnabled apply to each co
         await expect(page.frameLocator('iframe').locator('p')).toHaveText('After');
         assert.equal(await page.frameLocator('iframe').locator('p').evaluate(() => navigator.userAgent), 'Test agent');
       });
+      test('derives client hints from the user agent', async ({ browser }) => {
+        const page = await browser.newPage({ isMobile: true, userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7)' });
+        await page.goto(url.replace('127.0.0.1', 'localhost'));
+        assert.deepEqual(await page.evaluate(() => [navigator.userAgentData.platform, navigator.userAgentData.mobile]), ['Android', true]);
+        await page.close();
+      });
       test('sends its user agent with API requests', async ({ request, context }) => {
         assert.match(await (await request.get(url)).text(), /<title>Test agent</);
         assert.match(await (await context.request.get(url)).text(), /<title>Test agent</);
@@ -1276,7 +1282,7 @@ test('geolocation, permissions, userAgent and javaScriptEnabled apply to each co
       await assert.rejects(browser.newContext({ geolocation: { latitude: 91, longitude: 0 } }), /latitude/);
     });
   `);
-  assert.match((await run(path, '--executable-path', executablePath)).stdout, /6 passed, 0 failed, 0 skipped/);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /7 passed, 0 failed, 0 skipped/);
 });
 
 test('browser.newPage uses context options and owns an independent context', live, async t => {
