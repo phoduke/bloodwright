@@ -166,7 +166,7 @@ test('locator selector options constrain matches before finding descendants', li
       await expect(page.locator('.line', { hasText: 'rent =' }).locator('span')).toHaveText('80');
       await expect(page.locator('main').locator('.line', { hasText: 'Costs' }).locator('span', { hasText: /^3$/ })).toHaveText('3');
       assert.equal(await page.locator('.line', { hasText: 'missing' }).count(), 0);
-      await assert.rejects(lines.textContent(), /Strict locator matched 2 elements/);
+      await assert.rejects(lines.textContent(), /strict mode violation: locator resolved to 2 elements/);
     });
   `);
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
@@ -936,7 +936,7 @@ test('runner locators support attachment, indexed lists, sequential keys, and fi
       await expect(missing).toBeAttached({ attached: false });
       await expect(items.first()).toBeAttached();
       await expect(items.first()).not.toBeAttached({ attached: false });
-      await assert.rejects(expect(items).toBeAttached(), /Strict locator matched 2 elements/);
+      await assert.rejects(expect(items).toBeAttached(), /strict mode violation: locator resolved to 2 elements/);
       await assert.rejects(expect(missing).toBeAttached({ timeout: 25 }), /toBeAttached/);
       const listed = await items.all();
       expect(await Promise.all(listed.map(item => item.textContent()))).toEqual(['first', 'second']);
@@ -999,7 +999,7 @@ test('runner locators support attachment, indexed lists, sequential keys, and fi
       await assert.rejects(input.setInputFiles('no-such-file.txt'), /ENOENT/);
       await assert.rejects(page.locator('#text').setInputFiles([]), /file input/);
       await assert.rejects(page.locator('#one').setInputFiles([payload, empty]), /single file/);
-      await assert.rejects(page.locator('input[type=file]').setInputFiles([]), /Strict locator matched 2 elements/);
+      await assert.rejects(page.locator('input[type=file]').setInputFiles([]), /strict mode violation: locator resolved to 2 elements/);
       await assert.rejects(page.locator('#missing').setInputFiles([], { timeout: 25 }), /element not found/);
     });
   `);
