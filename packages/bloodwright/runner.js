@@ -15,7 +15,7 @@ import { DownloadStore, expect as pageExpect, initScriptSource, Page } from './r
 import { Routes } from './runner-route.js';
 import { APIRequestContext, createRequestContext, request } from './runner-request.js';
 import { applyStorageState, saveStorageState } from './runner-storage.js';
-import { checkContextOptions, launchSettings, unsupportedUse } from './runner-options.js';
+import { checkContextOptions, launchSettings, canIgnoreUse } from './runner-options.js';
 import { assertions, loadConfig, projectOptions, startWebServers, workerCount } from './runner-config.js';
 
 export { ElementHandle, Frame, FrameLocator, Locator, Page } from './runner-page.js';
@@ -151,9 +151,9 @@ function createTest(fixtures = new Map()) {
       const isBuiltIn = ['viewport', 'baseURL', 'colorScheme', 'reducedMotion', 'storageState', 'extraHTTPHeaders',
         'headless', 'timezoneId', 'isMobile', 'javaScriptEnabled', 'defaultBrowserType', 'ignoreHTTPSErrors',
         'geolocation', 'permissions', 'userAgent', 'locale', 'offline', 'deviceScaleFactor', 'hasTouch', 'screen'].includes(key);
-      const withoutEffect = !optionKey && unsupportedUse(key, value);
-      if (withoutEffect === false && !isBuiltIn) continue;
-      if (withoutEffect || !isBuiltIn && !optionKey) {
+      const ignorable = optionKey ? undefined : canIgnoreUse(key, value);
+      if (ignorable && !isBuiltIn) continue;
+      if (ignorable === false || !isBuiltIn && !optionKey) {
         throw new Error('Unsupported lightweight runner fixture option: ' + key);
       }
       if (isBuiltIn) builtIn.push([key, value]);

@@ -7,7 +7,7 @@ const isDefault = (value, fallback) => value === undefined || value === fallback
 const shared = { repeatEach: 1, respectGitIgnore: false };
 // Browser context options that have no effect yet, under `use`, `use.contextOptions` and browser.newContext().
 const context = { acceptDownloads: true, bypassCSP: false, clientCertificates: [], contrast: null, forcedColors: null,
-  httpCredentials: undefined, locateOnlyVisible: false, proxy: undefined, serviceWorkers: 'allow', strictSelectors: false };
+  httpCredentials: undefined, locateOnlyVisible: false, proxy: undefined, serviceWorkers: 'allow' };
 const contextOutput = { logger: undefined, recordHar: undefined, recordVideo: undefined };
 const errors = {
   use: { ...context, actionTimeout: 0, browserName: 'chromium', connectOptions: undefined, defaultBrowserType: 'chromium', navigationTimeout: 0,
@@ -48,11 +48,18 @@ export function checkContextOptions(options) {
   if (failed.length) throw new Error('Unsupported browser context options: ' + failed.join(', '));
 }
 
-/** Names the built-in option of `test.use()` that this runner lacks. */
-export function unsupportedUse(key, value) {
-  for (const table of [errors.use, warnings.use, { launchOptions: undefined, channel: undefined, contextOptions: undefined }]) {
-    if (Object.hasOwn(table, key)) return !isDefault(value, table[key]);
-  }
+const configOnly = { launchOptions: undefined, channel: undefined, contextOptions: undefined };
+const warned = new Set();
+
+/** Whether `test.use()` can go on without a known option it cannot apply. Undefined when the option is not one of those. */
+export function canIgnoreUse(key, value) {
+  const table = [errors.use, configOnly, warnings.use].find(table => Object.hasOwn(table, key));
+  if (!table) return;
+  if (isDefault(value, table[key])) return true;
+  if (table !== warnings.use) return false;
+  if (!warned.has(key)) console.warn('bloodwright test ignores this test.use() option: ' + key);
+  warned.add(key);
+  return true;
 }
 
 /** Throws for settings that could change a result, and returns the ones that only change output. */
