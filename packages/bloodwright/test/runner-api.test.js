@@ -1324,7 +1324,7 @@ test('runner page, keyboard, mouse, locator, and matcher APIs drive a real brows
         }
         setTimeout(() => { window.ready = 7; }, 100);
       });
-      expect(await page.waitForFunction(offset => window.ready && window.ready + offset, 1)).toBe(8);
+      expect(await (await page.waitForFunction(offset => window.ready && window.ready + offset, 1)).jsonValue()).toBe(8);
 
       const box = page.locator('#box');
       expect(await box.boundingBox()).toEqual({ x: 10, y: 20, width: 100, height: 50 });
