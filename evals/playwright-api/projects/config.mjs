@@ -85,7 +85,7 @@ F('quiet', true, T(`console.log('NOISE'); log('k')`), (r) => {
 });
 F('reportSlowTests', { max: 1, threshold: 1 }, T(`await new Promise(r => setTimeout(r, 50)); log('k')`), (r) => {
   ok('k')(r);
-  assert.match(r.out, /slow/i);
+  assert.match(r.out, /slow test file/i);
 });
 F('respectGitIgnore', true, T('log("k")'), gitIgnored, {
   cfg: { respectGitIgnore: true, testDir: '.' },
@@ -127,6 +127,7 @@ F(
   `import { v } from './plain'; test('x', () => log('v' + v));`,
   (r) => {
     assert.notEqual(r.code, 0, 'an external file was transpiled');
+    assert.match(r.out, /SyntaxError/);
   },
   { pre: { 'plain.ts': 'enum E { A } export const v = E.A;' } },
 );

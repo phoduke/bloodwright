@@ -194,6 +194,7 @@ E(
 // These settings need another browser or server, so the run must fail instead of using the given Chromium.
 const refused = (r) => {
   assert.notEqual(r.code, 0, 'the run passed');
+  assert(!/does not support|ignores these/i.test(r.out), 'the option itself was rejected');
   assert(!r.log.includes('Chrome'), 'the test ran in Chromium');
 };
 const userAgent = 'log(await page.evaluate(() => navigator.userAgent));';
