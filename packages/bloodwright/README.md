@@ -143,6 +143,8 @@ Redaction is on by default. `includeInputValues: true` includes fill, type and e
 
 This runner supports the `page`, `context`, and `browser` fixtures, custom test- and worker-scoped fixtures through `test.extend()`, basic `testInfo` fields, CSS and basic DOM role/text locators, and hooks. Use `test.use()` for `viewport`, `baseURL`, `colorScheme`, `reducedMotion`, `headless`, `extraHTTPHeaders`, `storageState`, `geolocation`, `permissions`, `userAgent`, and `javaScriptEnabled`. Keep using `playwright test` with the adapter for Playwright APIs and config options outside this subset.
 
+A config or project setting this runner does not support stops the run when it could change a result, such as `shard`, `globalSetup` or `dependencies`. Settings that only change output, such as `reporter` and `outputDir`, are listed in a warning and ignored.
+
 With multiple workers and a config file, tests in each spec stay together unless `fullyParallel` is enabled. Without a config, independent tests are assigned to the next available worker and specs with `beforeAll` or `afterAll` stay together. A spec with `test.describe.serial()` always stays on one worker in declaration order. The serial marker controls scheduling only; it does not skip later tests after a failure.
 
 The supported subset includes:
@@ -150,7 +152,8 @@ The supported subset includes:
 - Page: `emulateMedia` (`colorScheme`, `reducedMotion`, `media`), `viewportSize`, `setViewportSize`, `addInitScript`, `waitForFunction`, `mouse`, and `keyboard.press`, `down`, `up`, `type`, and `insertText`.
 - Frames: `page.mainFrame()`, `page.frames()`, `frame.evaluate()`, and `frame.evaluateHandle()` for functions that return a DOM node, whose handle has `contentFrame()`. This is enough for `@axe-core/playwright`.
 - Routing: `page.route()` and `context.route()` accept globs, regexes, or URL predicates. Handlers can `fulfill()`, `continue()`, `abort()`, or `fallback()`. Remove them with `unroute()` or `unrouteAll()`.
-- Storage state: `context.storageState({ path })` captures cookies and local storage from open pages. Restore state from an object or file with `browser.newContext({ storageState })`, `test.use({ storageState })`, or config `use.storageState`. IndexedDB and session storage are not included.
+- Storage state: `context.storageState({ path, indexedDB, opfs })` captures cookies and local storage for every origin the context visited, plus IndexedDB and OPFS on request. Restore it with `browser.newContext({ storageState })`, `test.use({ storageState })`, config `use.storageState`, or `context.setStorageState()`. Session storage is not included, and the `credentials` option throws.
+- Context state: `cookies()`, `addCookies()`, `clearPermissions()`, `setExtraHTTPHeaders()`, `setHTTPCredentials()`, `setDefaultTimeout()` and `setDefaultNavigationTimeout()` work as in Playwright.
 - Clock: `page.clock.install`, `fastForward`, `runFor`, `pauseAt`, `resume`, `setFixedTime`, and `setSystemTime`. The fake clock persists across page navigations.
 - Locator: `hover`, `focus`, `evaluate`, `boundingBox`, `pressSequentially`, `all`, and `setInputFiles`, alongside the actions and queries declared in the package types.
 - Matchers: `toBeNull`, `toBeGreaterThan`, `toBeGreaterThanOrEqual`, `toBeLessThan`, `toMatchObject`, `toBeAttached`, `toBeFocused`, `toBeInViewport`, `toHaveCSS`, `expect(callback).toPass`, and `expect.poll`, among others.
@@ -159,6 +162,8 @@ The supported subset includes:
 `page.viewportSize()` synchronously returns the configured `{ width, height }` (1280 × 720 by default). With `test.use({ viewport: null })` it returns `null` until you call `page.setViewportSize()`. It takes no arguments and does not measure the browser window.
 
 With `--workers` above 1, `--share-browser` runs every worker against one browser process instead of one each. Workers still give every test its own BrowserContext, and reach the browser through the runner's private CDP pipe, so no debugging port opens. A browser crash then fails the tests of every worker.
+
+An unhandled rejection, an error thrown in a timer, or a `process.exit()` fails the test that caused it, and the rest of the run continues. If a worker process dies, its running test fails (or is retried) and a new worker runs the remaining tests. With one worker, tests run in the CLI process, so a native crash still ends the run.
 
 ### Use an existing Chromium CDP browser
 

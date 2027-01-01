@@ -246,7 +246,7 @@ test('page.waitForResponse matches by URL, glob, RegExp and predicate and reads 
 
       // Unawaited timeout must not trigger an unhandled rejection.
       void page.waitForResponse('${origin}/never', { timeout: 50 });
-      await assert.rejects(page.waitForResponse('${origin}/never', { timeout: 200 }), /Timed out waiting for event: response/);
+      await assert.rejects(page.waitForResponse('${origin}/never', { timeout: 200 }), /Timeout 200ms exceeded while waiting for event "response"/);
       assert.throws(() => page.waitForResponse(42), /waitForResponse expects/);
     });
 
@@ -318,6 +318,25 @@ test('locator selector parsing preserves quoted attributes, text semantics, comb
       await expect(page.locator('.sm\\\\:visible')).toHaveText('Tailwind');
       await expect(page.frameLocator('#f').locator('h1, h2, h3')).toHaveCount(3);
       await expect(page.frameLocator('#f').locator('button[type="submit"], button:has-text("Sign In"), a:text("Login")')).toHaveCount(3);
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
+test('getByRole filters by level', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    test('levels', async ({ page }) => {
+      await page.setContent('<h1>One</h1><h2>Two</h2><h2 aria-level="1">Still two</h2>'
+        + '<div role="heading" aria-level="2">Also two</div><div role="heading">None</div>'
+        + '<ul role="tree"><li role="treeitem" aria-level="3">Leaf</li></ul>');
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText('One');
+      await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Two', 'Still two', 'Also two']);
+      await expect(page.getByRole('heading', { level: 2, name: 'Also' })).toHaveCount(1);
+      await expect(page.getByRole('heading', { level: 3 })).toHaveCount(0);
+      await expect(page.getByRole('treeitem', { level: 3 })).toHaveText('Leaf');
+      await expect(page.getByRole('heading')).toHaveCount(5);
     });
   `);
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
@@ -717,6 +736,23 @@ test('locator and page selectOption select by value, label and index', live, asy
   assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
 });
 
+test('evaluate names windows, documents and nodes in its result', live, async t => {
+  const path = await spec(t, `
+    import assert from 'node:assert/strict';
+    import { expect, test } from '@playwright/test';
+    test('references', async ({ page }) => {
+      await page.setContent('<p>Text</p>');
+      assert.equal(await page.evaluate(() => Object.assign(window, { marked: true })), 'ref: <Window>');
+      assert.equal(await page.evaluate(() => marked), true);
+      assert.deepEqual(await page.evaluate(() => ({ page: document, list: [document.body, 1] })),
+        { page: 'ref: <Document>', list: ['ref: <Node>', 1] });
+      assert.equal(await page.evaluate(() => new DOMParser().parseFromString('<p>', 'text/html')), 'ref: <Document>');
+      assert.equal(await page.locator('p').evaluate(element => element), 'ref: <Node>');
+    });
+  `);
+  assert.match((await run(path, '--executable-path', executablePath)).stdout, /1 passed, 0 failed, 0 skipped/);
+});
+
 test('page waits for events, downloads and timeout', live, async t => {
   const path = await spec(t, `
     import assert from 'node:assert/strict';
@@ -746,7 +782,7 @@ test('page waits for events, downloads and timeout', live, async t => {
       assert.equal(file.suggestedFilename(), 'fixture.txt');
       assert.equal(await file.failure(), null);
       assert.equal(await readFile(await file.path(), 'utf8'), 'hello');
-      await assert.rejects(page.waitForEvent('console', { timeout: 20 }), /Timed out waiting for event: console/);
+      await assert.rejects(page.waitForEvent('console', { timeout: 20 }), /Timeout 20ms exceeded while waiting for event "console"/);
       const rejected = page.waitForEvent('console', () => { throw new Error('bad predicate'); });
       await page.evaluate(() => console.log('predicate'));
       await assert.rejects(rejected, /bad predicate/);
@@ -757,7 +793,7 @@ test('page waits for events, downloads and timeout', live, async t => {
       const unfinished = page.waitForEvent('console', { timeout: 0 });
       await page.close();
       assert.equal(await closing, page);
-      await assert.rejects(unfinished, /Page closed while waiting for event: console/);
+      await assert.rejects(unfinished, /page, context or browser has been closed/);
     });
     test('another page downloads independently', async ({ page }) => {
       await page.setContent('<a download="other.txt" href="data:text/plain,world">Save</a>');
@@ -1332,7 +1368,7 @@ test('browser.newPage uses context options and owns an independent context', liv
       await assert.rejects(context.newPage(), /Please use browser.newContext/);
       await page.close();
       await page.close();
-      await assert.rejects(context.newPage(), /Browser context is closed/);
+      await assert.rejects(context.newPage(), /context or browser has been closed/);
       assert.deepEqual(await contexts(), before);
       await assert.rejects(browser.newPage({ timezoneId: 'Not/A_Zone' }), { message: 'Invalid timezone ID: Not/A_Zone' });
       assert.deepEqual(await contexts(), before);

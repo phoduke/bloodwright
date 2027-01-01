@@ -1,15 +1,19 @@
 import { AsyncLocalStorage, createHook } from 'node:async_hooks';
 import { fork } from 'node:child_process';
-import { on, once } from 'node:events';
+import { EventEmitter, on, once } from 'node:events';
 import { readdir, realpath, stat } from 'node:fs/promises';
 import nodeModule, { register } from 'node:module';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { setImmediate as settled } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { MessageChannel } from 'node:worker_threads';
 import { launchDirect } from './direct.js';
 import { shareBrowser, sharedBrowserClient } from './shared-browser.js';
 import { operationTimeout } from './launcher.js';
-import { DownloadStore, expect as pageExpect, initScriptSource, Page, selectors } from './runner-page.js';
+import { filterCookies, fromProtocolCookie, toProtocolCookie } from './runner-cookies.js';
+import { closedMessage, waitForEvent } from './runner-events.js';
+import { checkHeaders, DownloadStore, expect as pageExpect, initScriptSource, Page, selectors } from './runner-page.js';
 import { Routes } from './runner-route.js';
 import { APIRequestContext, createRequestContext, request } from './runner-request.js';
 import { applyStorageState, saveStorageState } from './runner-storage.js';
@@ -45,6 +49,9 @@ const timerHook = createHook({
   },
 });
 class Skip extends Error {}
+const exitProcess = process.exit.bind(process);
+let activeTest; // The test an error outside any awaited promise belongs to when its own test is unknown.
+let failPhase; // Fails the running test body, hook, or fixture. Set only while one runs.
 let current;
 let specRoots;
 let collected = false;
@@ -190,7 +197,7 @@ function createTest(fixtures = new Map()) {
         throw new TypeError('Invalid lightweight runner fixture: ' + name);
       }
       const optionKey = option === true ? inherited?.optionKey ?? {} : undefined;
-      extended.set(name, { setup, scope, auto, inherited, optionKey });
+      extended.set(name, { setup, scope, auto, inherited, optionKey, configurable: isTuple && options.option === true });
     }
     return createTest(extended);
   };
@@ -308,17 +315,20 @@ async function importSpecs(files) {
 async function withTimeout(fn, timeout, title, info) {
   const controller = new AbortController();
   const scope = {
-    signal: controller.signal, timers: timeout || info ? new Set() : undefined, timedOut: false,
+    signal: controller.signal, timers: timeout || info ? new Set() : undefined, timedOut: false, test: activeTest,
     pendingSteps: timeout || info ? new Set() : undefined,
   };
   let elapsed = 0, paused = 0;
   let timer, startedAt = performance.now();
-  function expire() {
+  function fail(error) {
     scope.timedOut = true;
+    controller.abort(error);
+    for (const pending of scope.timers ?? []) clearTimeout(pending);
+  }
+  function expire() {
     const pending = [...scope.pendingSteps].map(step => step.label + (step.reason ? ': ' + step.reason : ''));
     const detail = pending.length ? ' while waiting for ' + pending.join('; ') : '';
-    controller.abort(new Error('Timed out after ' + timeout + ' ms: ' + title + detail));
-    for (const pending of scope.timers) clearTimeout(pending);
+    fail(new Error('Timed out after ' + timeout + ' ms: ' + title + detail));
   }
   function arm() {
     if (timeout && !paused) timer = setTimeout(expire, Math.max(0, timeout - elapsed - (performance.now() - startedAt)));
@@ -348,8 +358,11 @@ async function withTimeout(fn, timeout, title, info) {
     abort = () => reject(controller.signal.reason);
     controller.signal.addEventListener('abort', abort, { once: true });
   });
+  const outerPhase = failPhase;
+  failPhase = fail;
   try { return await Promise.race([canceled, runtime.run(scope, fn, controller.signal)]); }
   finally {
+    failPhase = outerPhase;
     clearTimeout(timer);
     scope.timers = undefined;
     controller.signal.removeEventListener('abort', abort);
@@ -362,6 +375,45 @@ const errorText = error => error?.stack ?? String(error);
 function failure(name, error) {
   return error instanceof Skip ? { name, status: 'skipped' }
     : { name, status: 'failed', error: errorText(error) };
+}
+
+function collectResults() {
+  const results = [];
+  return {
+    results,
+    add: result => { results.push(result); },
+    amend(index, error) {
+      const result = results[index];
+      if (result.status === 'failed') result.error += '\n' + error;
+      else Object.assign(result, { status: 'failed', error });
+    },
+  };
+}
+
+/** Keeps a stray rejection, uncaught error, or process.exit() inside the test that caused it. */
+function containStrayErrors(report) {
+  let exitError;
+  function onError(error) {
+    if (error === exitError) return;
+    const test = runtime.getStore()?.test ?? activeTest;
+    if (!test) throw error;
+    if (test.index !== undefined) report.amend(test.index, errorText(error));
+    else if (test === activeTest && failPhase) failPhase(error);
+    else test.errors.push(error);
+  }
+  const exit = process.exit;
+  process.exit = code => {
+    const error = new Error('process.exit(' + (code ?? '') + ') was called during a test');
+    onError(error);
+    throw exitError = error;
+  };
+  process.on('unhandledRejection', onError);
+  process.on('uncaughtException', onError);
+  return () => {
+    process.exit = exit;
+    process.off('unhandledRejection', onError);
+    process.off('uncaughtException', onError);
+  };
 }
 
 const parameterNames = new WeakMap();
@@ -397,6 +449,7 @@ function startFixture(name, setup, deps, info) {
     get timers() { return phase.timers; },
     get timedOut() { return phase.timedOut; },
     get pendingSteps() { return phase.pendingSteps; },
+    get test() { return phase.test; },
   };
   const done = Promise.resolve().then(() => runtime.run(scope, setup, deps, async value => {
     if (used || stopped) throw new Error('Fixture ' + name + ' called use after setup or more than once');
@@ -437,7 +490,7 @@ async function withSignalCleanup(run, worker = false) {
       for (const result of results) {
         if (result.status === 'rejected') console.error('Shutdown failed: ' + closeErrorText(result.reason));
       }
-      process.exit(exitCode);
+      exitProcess(exitCode);
     })();
   }
   const interrupt = () => stop('SIGINT', 130);
@@ -505,14 +558,30 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
   const scripts = [];
   const grantedPermissions = new Map();
   let granting = Promise.resolve();
-  let offline, primary, routesTouched = false;
-  let closing;
+  let offline, primary, touched = false;
+  let closing, closeReason;
   let requestContext;
   let opened = 0;
-  const context = {
+  settings.navigationTimeout ??= settings.timeout;
+  const restoredOrigins = new Set();
+  const storageOrigins = () => new Set([...restoredOrigins, ...[...pages].flatMap(page => page.sessionInfo().origins)]);
+  // Reading and restoring storage needs scripts.
+  const createStoragePage = () => Page.create(client, browserContextId, { ...settings, javaScriptEnabled: true }, getScope);
+  const assertOpen = () => { if (closing) throw new Error(closedMessage(closeReason)); };
+  const context = Object.defineProperties(new EventEmitter(), Object.getOwnPropertyDescriptors({
     browser: () => browserValue,
+    pages: livePages,
+    isClosed: () => Boolean(closing),
+    setDefaultTimeout(timeout) { settings.timeout = timeout; },
+    setDefaultNavigationTimeout(timeout) { settings.navigationTimeout = timeout; },
+    async waitForEvent(event, options = {}) {
+      const { predicate, timeout = settings.timeout, signal } = typeof options === 'function' ? { predicate: options } : options;
+      const closed = () => new Error(closedMessage(closeReason));
+      if (closing) throw closed();
+      return waitForEvent(context, event, { predicate, timeout, signal, scope: getScope()?.signal, failures: [[context, 'close', closed]] }).promise;
+    },
     get request() {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       return requestContext ??= new APIRequestContext(settings, undefined, {
         get: async () => (await client.send('Storage.getCookies', { browserContextId })).cookies
           .map(cookie => ({ ...cookie, domain: cookie.domain.toLowerCase() })),
@@ -521,7 +590,7 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
       }, () => getScope()?.signal);
     },
     async newPage() {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       if (ownsPage && opened) throw new Error('Please use browser.newContext()');
       const first = opened++ === 0;
       const page = first && slot
@@ -531,7 +600,7 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
       if (first) primary = page;
       if (closing) {
         page.dispose();
-        throw new Error('Browser context is closed');
+        assertOpen();
       }
       pages.add(page);
       page.context = () => context;
@@ -553,17 +622,17 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
       return page;
     },
     async setOffline(value) {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       offline = Boolean(value);
       await Promise.all(livePages().map(page => page.setOffline(offline)));
     },
     async setGeolocation(value) {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       geolocation = checkGeolocation(value);
       await Promise.all(livePages().map(page => page.setGeolocation(geolocation)));
     },
     async grantPermissions(permissions, { origin } = {}) {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       const key = origin === undefined ? undefined : new URL(origin).origin;
       const requested = permissions.map(permission => {
         if (!permissionTypes.has(permission)) throw new Error('Unknown permission: ' + permission);
@@ -579,16 +648,58 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
     },
     async addInitScript(script, arg) {
       const source = await initScriptSource(script, arg);
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       scripts.push(source);
       await Promise.all(livePages().map(page => page.addInitScript(source)));
     },
-    route: (...args) => { routesTouched = true; return routes.route(...args); },
-    unroute: (...args) => { routesTouched = true; return routes.unroute(...args); },
-    unrouteAll: () => { routesTouched = true; return routes.unrouteAll(); },
-    storageState: options => saveStorageState(client, browserContextId, pages, options),
+    route: (...args) => { touched = true; return routes.route(...args); },
+    unroute: (...args) => { touched = true; return routes.unroute(...args); },
+    unrouteAll: () => { touched = true; return routes.unrouteAll(); },
+    async clearPermissions() {
+      assertOpen();
+      const operation = granting.then(async () => {
+        grantedPermissions.clear();
+        await client.send('Browser.resetPermissions', { browserContextId });
+      });
+      granting = operation.catch(() => {});
+      return operation;
+    },
+    async setExtraHTTPHeaders(headers) {
+      assertOpen();
+      touched = true;
+      settings.extraHTTPHeaders = checkHeaders(headers);
+      await Promise.all(livePages().map(page => page.updateExtraHeaders()));
+    },
+    async setHTTPCredentials(credentials) {
+      assertOpen();
+      touched = true;
+      settings.httpCredentials = credentials ?? undefined;
+      await Promise.all(livePages().map(page => page.routing.update()));
+    },
+    async storageState(options) {
+      assertOpen();
+      return saveStorageState(client, browserContextId,
+        { pages: livePages(), origins: storageOrigins(), createPage: createStoragePage }, options);
+    },
+    async setStorageState(state) {
+      assertOpen();
+      touched = true;
+      await Promise.all(livePages().map(page => page.clearCache()));
+      const origins = await applyStorageState(client, browserContextId, createStoragePage, state, { replace: storageOrigins() });
+      restoredOrigins.clear();
+      for (const origin of origins) restoredOrigins.add(origin);
+    },
+    async cookies(urls) {
+      assertOpen();
+      const { cookies } = await client.send('Storage.getCookies', { browserContextId });
+      return filterCookies(cookies.map(fromProtocolCookie), urls);
+    },
+    async addCookies(cookies) {
+      assertOpen();
+      await client.send('Storage.setCookies', { browserContextId, cookies: cookies.map(toProtocolCookie) });
+    },
     async clearCookies({ name, domain, path } = {}) {
-      if (closing) throw new Error('Browser context is closed');
+      assertOpen();
       if (name === undefined && domain === undefined && path === undefined) {
         await client.send('Storage.clearCookies', { browserContextId });
         return;
@@ -603,29 +714,35 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
       }));
       if (expired.length) await client.send('Storage.setCookies', { browserContextId, cookies: expired });
     },
-    close() {
+    close({ reason } = {}) {
+      closeReason ??= reason;
       return closing ??= (async () => {
         await requestContext?.dispose();
-        for (const page of pages) page.dispose();
+        for (const page of pages) {
+          page.closeReason ??= reason;
+          page.dispose();
+        }
         try {
-        if (!isDisconnected?.()) await client.send('Target.disposeBrowserContext', { browserContextId });
-      }
-        finally {
+          if (!isDisconnected?.()) await client.send('Target.disposeBrowserContext', { browserContextId });
+        } finally {
           activeDownloads.delete(downloads);
           try { await downloads.close(); }
-        finally { onClosed?.(context); }
+          finally {
+            onClosed?.(context);
+            context.emit('close', context);
+          }
         }
         checkErrors([...pages].flatMap(page => page.routing.errors));
       })();
     },
-  };
+    async [Symbol.asyncDispose]() { await context.close(); },
+  }));
   if (settings.storageState !== undefined || settings.permissions?.length) {
     try {
       if (settings.permissions?.length) await context.grantPermissions(settings.permissions);
       if (settings.storageState !== undefined) {
-        // Restoring local storage needs scripts.
-        await applyStorageState(client, browserContextId,
-          () => Page.create(client, browserContextId, { ...settings, javaScriptEnabled: true }, getScope), settings.storageState);
+        const origins = await applyStorageState(client, browserContextId, createStoragePage, settings.storageState);
+        for (const origin of origins) restoredOrigins.add(origin);
       }
     }
     catch (error) {
@@ -634,7 +751,7 @@ async function createRunnerContext(client, browserValue, settings, activeDownloa
     }
   }
   return { context, browserContextId, client, getPrimary: () => primary,
-    canRecycle: () => !closing && canRecycleOptions(settings) && !geolocation && opened === 1 && !requestContext && !routesTouched && !scripts.length && !grantedPermissions.size && offline === undefined
+    canRecycle: () => !closing && canRecycleOptions(settings) && !geolocation && opened === 1 && !requestContext && !touched && !scripts.length && !grantedPermissions.size && offline === undefined
       && Boolean(primary?.isRecyclable()) && primary.routing.errors.length === 0 };
 }
 
@@ -727,14 +844,14 @@ function attachedBrowser(client, timeout, workerBrowsers) {
   return browser;
 }
 
-function execute(units, options, workerIndex, shutdown, shared = false) {
+function execute(units, options, workerIndex, shutdown, report, shared = false) {
   const controller = new AbortController();
   const browsers = new Set();
-  return attachments.run({ controller, browsers, timeout: options.timeout }, () => executeWorker(units, options, workerIndex, shutdown, shared));
+  return attachments.run({ controller, browsers, timeout: options.timeout }, () => executeWorker(units, options, workerIndex, shutdown, report, shared));
 }
 
-async function executeWorker(units, options, workerIndex, shutdown, shared) {
-  const results = [];
+async function executeWorker(units, options, workerIndex, shutdown, report, shared) {
+  let reported = 0;
   const attached = attachments.getStore();
   const { timeout, retries = 0 } = options;
   const browsers = new Map();
@@ -790,6 +907,7 @@ async function executeWorker(units, options, workerIndex, shutdown, shared) {
   };
   shutdown.cleanups.push(closeBrowser);
   const workerCache = new Map();
+  const configured = new Map();
   const workerInstances = [];
   const remaining = new Map();
   const started = new Map();
@@ -885,6 +1003,10 @@ async function executeWorker(units, options, workerIndex, shutdown, shared) {
       if (worker && definition.scope !== 'worker') throw new Error('Worker fixture cannot depend on test fixture: ' + name);
       const override = fixtureOptions.get(definition.optionKey);
       if (override?.value !== undefined) return { instance: override, value: override.value };
+      if (definition.configurable && options.use?.[name] !== undefined) {
+        if (!configured.has(name)) configured.set(name, { instance: {}, value: options.use[name] });
+        return configured.get(name);
+      }
       if (chain.some(item => item.definition === definition)) {
         throw new Error('Fixture dependency cycle: ' + [...chain.map(item => item.name), name].join(' -> '));
       }
@@ -1031,6 +1153,7 @@ async function executeWorker(units, options, workerIndex, shutdown, shared) {
     checkErrors(errors);
   }
   timerHook.enable();
+  const release = containStrayErrors(report);
   try {
     for await (const cases of units) {
       for (const { groups } of cases) for (const group of groups) remaining.set(group, (remaining.get(group) ?? 0) + 1);
@@ -1046,12 +1169,20 @@ async function executeWorker(units, options, workerIndex, shutdown, shared) {
         let result;
         const began = performance.now();
         const endingGroups = [...entry.groups].reverse().filter(group => remaining.get(group) === 1);
-        for (let retry = 0; retry <= entryRetries; retry++) {
+        const test = activeTest = { errors: [] };
+        for (let retry = entry.retry ?? 0; retry <= entryRetries; retry++) {
           shutdown.signal.throwIfAborted();
+          if (retry) report.retry?.(retry);
           info.retry = retry;
           info.timeout = entryTimeout;
           try { await run(entry, info); result = { name: entry.name, status: 'passed' }; }
           catch (error) { result = failure(entry.name, error); }
+          // A rejection that nothing handles surfaces only after pending promises settle.
+          await settled();
+          for (const error of test.errors.splice(0)) {
+            if (result.status === 'failed') result.error += '\n' + errorText(error);
+            else result = failure(entry.name, error);
+          }
           for (const group of endingGroups) {
             if (result.status === 'failed' && retry < entryRetries && !started.get(group)?.error) continue;
             if (!started.has(group)) continue;
@@ -1069,23 +1200,22 @@ async function executeWorker(units, options, workerIndex, shutdown, shared) {
           }
         }
         for (const group of entry.groups) remaining.set(group, remaining.get(group) - 1);
-        results.push({ ...result, duration: Math.round(performance.now() - began) });
+        report.add({ ...result, duration: Math.round(performance.now() - began) });
+        test.index = reported++;
       }
     }
     const errors = [];
     await tearDown(workerInstances, errors, 'Worker');
-    if (errors.length) {
-      const last = results.at(-1);
-      const details = errors.map(errorText).join('\n');
-      if (last.status === 'failed') last.error += '\n' + details;
-      else Object.assign(last, { status: 'failed', error: details });
-    }
+    if (errors.length) report.amend(reported - 1, errors.map(errorText).join('\n'));
   } finally {
     timerHook.disable();
     try { await closeBrowser(); }
     catch (error) { closeError = closeErrorText(error); }
+    await settled();
+    release();
+    activeTest = undefined;
   }
-  return { results, closeError };
+  return { closeError };
 }
 
 const workerFlag = '--bloodwright-test-worker';
@@ -1115,7 +1245,8 @@ function forkWorker() {
   return child;
 }
 
-function worker(child, nextUnit, knownFiles, options, workerIndex, shutdown, sharing, project) {
+/** Runs units in one worker. A worker that dies fails only its running test and hands back the rest as `unfinished`. */
+function worker(child, unit, nextUnit, tests, knownFiles, options, workerIndex, shutdown, sharing, project) {
   return new Promise((resolve, reject) => {
     sharing?.serve(child);
     shutdown.cleanups.push(async signal => {
@@ -1125,26 +1256,55 @@ function worker(child, nextUnit, knownFiles, options, workerIndex, shutdown, sha
       if (!await workerExitedWithin(child, 500)) throw new Error('Test worker did not exit: ' + child.pid);
     });
     let reply;
+    const report = collectResults();
+    let done = 0, attempt = unit.retry ?? 0;
     function send(message) {
       child.send(message, error => {
-        if (error && !shutdown.signal.aborted) {
+        // A dead worker also emits `exit`, which settles its tests.
+        if (error && !shutdown.signal.aborted && child.exitCode === null && child.signalCode === null) {
           child.kill();
           reject(error);
         }
       });
     }
     child.on('message', message => {
-      if (message.type === 'cdp') return;
-      if (message.type !== 'ready') reply = message;
-      else if (!shutdown.signal.aborted) send(nextUnit() ?? null);
+      switch (message.type) {
+        case 'cdp': return;
+        case 'result':
+          report.add(message.result);
+          done++;
+          attempt = 0;
+          return;
+        case 'amend': report.amend(message.index, message.error); return;
+        case 'retry': attempt = message.retry; return;
+        case 'ready':
+          if (shutdown.signal.aborted) return;
+          unit = nextUnit();
+          done = 0;
+          send(unit ?? null);
+          return;
+        default: reply = message;
+      }
     });
     child.once('error', reject);
     child.once('exit', (code, signal) => {
-      if (reply?.error) reject(new Error(reply.error));
-      else if (code !== 0 || !reply?.results) reject(new Error('Test worker exited with ' + (signal ?? code)));
-      else resolve(reply);
+      const { results } = report;
+      if (reply?.error) return reject(new Error(reply.error));
+      if (code === 0 && reply) return resolve({ results, closeError: reply.closeError });
+      const exit = 'Test worker exited with ' + (signal ?? code);
+      const [running, ...rest] = unit?.ids.slice(done) ?? [];
+      if (shutdown.signal.aborted || !running && !results.length) return reject(new Error(exit));
+      if (!running) {
+        report.amend(results.length - 1, exit + ' after its tests ran');
+        return resolve({ results, crashed: true });
+      }
+      const entry = tests.get(running);
+      const retries = Object.assign({}, ...entry.groups.map(group => group.configuration)).retries ?? options.retries ?? 0;
+      if (attempt < retries) return resolve({ results, unfinished: { file: unit.file, ids: [running, ...rest], retry: attempt + 1 } });
+      report.add({ name: entry.name, status: 'failed', duration: 0, error: exit + ' while running this test' });
+      resolve({ results, crashed: true, unfinished: rest.length ? { file: unit.file, ids: rest } : undefined });
     });
-    send({ unit: nextUnit(), knownFiles, options, workerIndex, shared: Boolean(sharing), project });
+    send({ unit, knownFiles, options, workerIndex, shared: Boolean(sharing), project });
   });
 }
 
@@ -1159,7 +1319,7 @@ async function* workerUnits(unit, knownFiles, { signal }, project) {
   const roots = createSpecRoots(knownFiles);
   const loaded = new Map();
   while (unit) {
-    const { file, ids } = unit;
+    const { file, ids, retry } = unit;
     let byId = loaded.get(file);
     if (!byId) {
       const cases = await collectSpecs([file], roots);
@@ -1168,7 +1328,7 @@ async function* workerUnits(unit, knownFiles, { signal }, project) {
     }
     const selected = ids.map(id => byId.get(id));
     if (selected.some(entry => !entry || entry.skipped)) throw new Error('Worker and parent discovered different tests');
-    yield selected.map(entry => inProject(entry, project));
+    yield selected.map((entry, index) => ({ ...inProject(entry, project), retry: index ? undefined : retry }));
     signal.throwIfAborted();
     [unit] = await Promise.all([
       nextMessage(signal),
@@ -1177,13 +1337,19 @@ async function* workerUnits(unit, knownFiles, { signal }, project) {
   }
 }
 
+const workerReport = Object.fromEntries(Object.entries({
+  add: result => ({ type: 'result', result }),
+  amend: (index, error) => ({ type: 'amend', index, error }),
+  retry: retry => ({ type: 'retry', retry }),
+}).map(([name, message]) => [name, (...args) => { if (process.connected) process.send(message(...args), () => {}); }]));
+
 function workerMain() {
   process.once('message', async ({ unit, knownFiles, options, workerIndex, shared, project }) => {
     await withSignalCleanup(async shutdown => {
       let reply;
       try {
         reply = await assertions.run(options.expectTimeout,
-          () => execute(workerUnits(unit, knownFiles, shutdown, project), options, workerIndex, shutdown, shared));
+          () => execute(workerUnits(unit, knownFiles, shutdown, project), options, workerIndex, shutdown, workerReport, shared));
       } catch (error) { reply = { error: errorText(error) }; }
       if (shutdown.signal.aborted || !process.connected) return;
       await new Promise(resolve => process.send(reply, () => {
@@ -1280,6 +1446,7 @@ async function run(paths, { config: configPath, project: selected, workers: cliW
     closeWebServers = await startWebServers(config.webServer, root, shutdown);
     for (const { project, active, units } of runs) {
       const { use, retries, expect } = project;
+      if (workers > 1) checkTransferable(use);
       const execution = { ...options, use, retries, cliHeadless, headless: cliHeadless ?? use.headless,
         timeout: operationTimeout(cliTimeout ?? project.timeout),
         expectTimeout: expect?.timeout === undefined ? undefined : operationTimeout(expect.timeout) };
@@ -1292,19 +1459,41 @@ async function run(paths, { config: configPath, project: selected, workers: cliW
   return reportResults(reports, total, durations, shutdown);
 }
 
+/** Workers receive `use` as JSON, which would silently change a function, RegExp or Date. */
+function checkTransferable(use) {
+  for (const [name, value] of Object.entries(use)) {
+    if (value !== undefined && !isDeepStrictEqual(JSON.parse(JSON.stringify(value) ?? 'null'), value)) {
+      throw new Error('use.' + name + ' must be plain JSON data to run with more than one worker. Use --workers 1');
+    }
+  }
+}
+
 async function runProject(active, units, files, workers, execution, shutdown, project, booted) {
   if (workers === 1) {
-    return [await assertions.run(execution.expectTimeout, () => execute([active], execution, 0, shutdown))];
+    const report = collectResults();
+    const { closeError } = await assertions.run(execution.expectTimeout, () => execute([active], execution, 0, shutdown, report));
+    return [{ results: report.results, closeError }];
   }
-  let next = 0;
+  const queue = [...units];
+  const tests = new Map(active.map(entry => [entry.id, entry]));
   const sharing = execution.shareBrowser ? shareBrowser(browserOptions(execution), shutdown.signal) : undefined;
   if (sharing) shutdown.cleanups.push(sharing.close);
-  const batches = await Promise.allSettled(Array.from({ length: Math.min(workers, units.length) },
-    (_, index) => worker(booted.shift() ?? forkWorker(), () => units[next++], files, execution, index, shutdown, sharing, project)));
+  async function runSlot(index) {
+    const reports = [];
+    let unit = queue.shift();
+    while (unit) {
+      const report = await worker(booted.shift() ?? forkWorker(), unit, () => queue.shift(), tests, files, execution, index,
+        shutdown, sharing, project);
+      reports.push(report);
+      unit = report.unfinished ?? (report.crashed ? queue.shift() : undefined);
+    }
+    return reports;
+  }
+  const batches = await Promise.allSettled(Array.from({ length: Math.min(workers, units.length) }, (_, index) => runSlot(index)));
   await sharing?.close();
   const error = batches.find(batch => batch.status === 'rejected');
   if (error) throw error.reason;
-  return batches.map(batch => batch.value);
+  return batches.flatMap(batch => batch.value);
 }
 
 function reportResults(reports, total, durations, shutdown) {

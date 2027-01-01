@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { DirectPage, modifierMask } from './direct-session.js';
 import { operationTimeout } from './launcher.js';
 import { matchesAriaSnapshot, parseAriaSnapshot } from './runner-aria.js';
+import { closedMessage, TimeoutError, waitForEvent } from './runner-events.js';
 import { globUrlMatcher, PageRoutes } from './runner-route.js';
 import { assertions } from './runner-config.js';
 import { userAgentMetadata } from './runner-emulation.js';
@@ -276,12 +277,15 @@ function matchesExact(actual, expected) {
 }
 
 async function within(promise, ms, signal) {
-  const timer = new AbortController();
-  const aborted = signal ? AbortSignal.any([signal, timer.signal]) : timer.signal;
+  const { promise: ended, resolve, reject } = Promise.withResolvers();
+  const timer = setTimeout(resolve, ms);
+  const abort = () => reject(signal.reason);
+  signal?.addEventListener('abort', abort, { once: true });
   try {
-    return await Promise.race([promise, delay(ms, undefined, { signal: aborted })]);
+    return await Promise.race([promise, ended]);
   } finally {
-    timer.abort();
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
@@ -292,7 +296,8 @@ async function poll(probe, timeout, message, signal, strict = false, intervals) 
   for (let attemptIndex = 0, interval = 8;; attemptIndex++, interval = Math.min(100, interval * 2)) {
     signal?.throwIfAborted();
     const attempt = probe(deadline - performance.now());
-    const result = await (strict && ms ? within(attempt, Math.max(0, deadline - performance.now()), signal) : attempt);
+    // A page that is busy or navigating can hold an attempt past the deadline.
+    const result = await (ms ? within(attempt, Math.max(0, deadline - performance.now()), signal) : attempt);
     signal?.throwIfAborted();
     if (result !== undefined && (!strict || performance.now() < deadline)) return result;
     const remaining = deadline - performance.now();
@@ -301,7 +306,7 @@ async function poll(probe, timeout, message, signal, strict = false, intervals) 
     await delay(Math.min(pause, remaining), undefined, { signal });
     if (performance.now() >= deadline) break;
   }
-  throw new Error(typeof message === 'function' ? message() : message);
+  throw new TimeoutError(typeof message === 'function' ? message() : message);
 }
 
 async function inspect({ selectors, operation, value, remaining, previous, motionEv, readKey, position, frame, engineCount }) {
@@ -405,6 +410,12 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     }
     return roles[el.tagName];
   }
+  function ariaLevel(el) {
+    const [, native] = /^H([1-6])$/.exec(el.tagName) ?? [];
+    if (native) return Number(native);
+    const level = ['heading', 'listitem', 'row', 'treeitem'].includes(role(el)) ? Number(el.getAttribute('aria-level')) : 0;
+    return Number.isInteger(level) && level > 0 ? level : 0;
+  }
   // Content that the browser skips, as in a closed details element, can still have a size and visible styles.
   const skipped = el => !Element.prototype.checkVisibility.call(el);
   function visible(el) {
@@ -463,7 +474,7 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
     }
     let nodes = [root];
     for (const selector of selectors) {
-      const { kind, query, index, name, includeHidden } = selector;
+      const { kind, query, index, name, includeHidden, level } = selector;
       if (kind === 'or') {
         nodes = [...new Set([...nodes, ...select(query)])].sort((a, b) => {
           if (a === b) return 0;
@@ -503,6 +514,7 @@ async function inspect({ selectors, operation, value, remaining, previous, motio
       } else {
         nodes = [...new Set(nodes.flatMap(el => queryOpenRoots(el, '*')))].filter(el => {
           if (kind === 'role') return role(el) === query && (includeHidden || !ariaHidden(el))
+            && (level === undefined || ariaLevel(el) === level)
             && (!name || match(accessibleName(el, query), name));
           if (kind === 'label') return match(label(el), query) && (el.labels?.length
             || el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby'));
@@ -1202,6 +1214,11 @@ async function evaluationResult(value) {
   const seen = new WeakMap();
   function visit(item) {
     if (!item || typeof item !== 'object') return item;
+    // These cannot be copied. The result names them, as in Playwright.
+    const { window, Document, Node } = globalThis;
+    if (item === window) return 'ref: <Window>';
+    if (typeof Document === 'function' && item instanceof Document) return 'ref: <Document>';
+    if (typeof Node === 'function' && item instanceof Node) return 'ref: <Node>';
     const type = Object.prototype.toString.call(item);
     if (type === '[object DOMRect]' || type === '[object DOMRectReadOnly]') {
       return DOMRectReadOnly.prototype.toJSON.call(item);
@@ -1372,6 +1389,14 @@ async function setFiles(page, files, getElement) {
   }
 }
 
+export function checkHeaders(headers) {
+  const entries = Object.entries(headers).filter(([, value]) => value !== undefined);
+  for (const [name, value] of entries) {
+    if (typeof value !== 'string') throw new Error(`Expected value of header "${name}" to be String, but "${typeof value}" is found.`);
+  }
+  return Object.fromEntries(entries);
+}
+
 const inspectSource = '(' + inspect + ')';
 const needsEngines = 'bloodwright: needs engines';
 const isoInspectorSource = "if(typeof location!=='undefined'&&location.href==='about:blank'){}else{globalThis.__bwInspect=" + inspectSource + ';}';
@@ -1467,10 +1492,12 @@ export class Page extends DirectPage {
   #domContentLoaded = false;
   #lastNetworkActivity = performance.now();
   #networkIdle = false;
+  #extraHeaders;
 
   constructor(client, targetId, options, getScope, contextRoutes) {
     super(client, targetId);
-    this.options = options;
+    // A page default overrides the context's, which may change later.
+    this.options = Object.create(options);
     this.getScope = getScope;
     this.routing = new PageRoutes(this, contextRoutes, (method, params) => super.send(method, params));
     this.mouse = new Mouse(this);
@@ -1665,9 +1692,7 @@ export class Page extends DirectPage {
         commands.push(['Emulation.setEmulatedMedia', mediaParams(page.media)]);
       }
       commands.push(...page.frameCommands());
-      if (options.extraHTTPHeaders) commands.push(['Network.enable', {}]);
       await page.attach(commands);
-      if (options.extraHTTPHeaders) page.#network = Promise.resolve();
       const { timezoneId } = options;
       if (timezoneId) {
         try { await page.send('Emulation.setTimezoneOverride', { timezoneId }); }
@@ -1676,7 +1701,7 @@ export class Page extends DirectPage {
           if (!error.message.includes('Timezone override is already in effect')) throw error;
         }
       }
-      if (options.extraHTTPHeaders) await page.send('Network.setExtraHTTPHeaders', { headers: options.extraHTTPHeaders });
+      if (options.extraHTTPHeaders) await page.updateExtraHeaders();
       await page.routing.update();
       return page;
     } catch (error) {
@@ -1831,6 +1856,33 @@ export class Page extends DirectPage {
     return this.#closeContext ? this.#closeContext() : super.close();
   }
 
+  async [Symbol.asyncDispose]() { await this.close(); }
+
+  setDefaultTimeout(timeout) { this.options.timeout = timeout; }
+  setDefaultNavigationTimeout(timeout) { this.options.navigationTimeout = timeout; }
+
+  get navigationTimeout() {
+    const own = name => Object.hasOwn(this.options, name) ? this.options[name] : undefined;
+    return own('navigationTimeout') ?? own('timeout') ?? this.options.navigationTimeout ?? this.options.timeout;
+  }
+
+  async setExtraHTTPHeaders(headers) {
+    this.#tainted = true;
+    this.#extraHeaders = checkHeaders(headers);
+    await this.updateExtraHeaders();
+  }
+
+  async updateExtraHeaders() {
+    await this.#ensureNetwork();
+    const headers = new Map();
+    for (const [name, value] of [...Object.entries(this.options.extraHTTPHeaders ?? {}), ...Object.entries(this.#extraHeaders ?? {})]) {
+      headers.set(name.toLowerCase(), [name, value]);
+    }
+    await this.send('Network.setExtraHTTPHeaders', { headers: Object.fromEntries(headers.values()) });
+  }
+
+  async clearCache() { await this.send('Network.clearBrowserCache'); }
+
   send(method, params) {
     this.signal?.throwIfAborted();
     return super.send(method, params);
@@ -1873,6 +1925,15 @@ export class Page extends DirectPage {
     });
     if (exceptionDetails) throw thrown(exceptionDetails);
     return handle ? result : decode(result);
+  }
+
+  /** Evaluates out of reach of the page's own overrides. */
+  async evaluateIsolated(fn, arg) {
+    const { result, exceptionDetails } = await this.send('Runtime.evaluate', {
+      contextId: await this.#ensureIsoContext(), expression: scriptSource(fn, arg), awaitPromise: true, returnByValue: true,
+    });
+    if (exceptionDetails) throw thrown(exceptionDetails);
+    return decode(result);
   }
 
   async #installInspector() {
@@ -2105,57 +2166,33 @@ export class Page extends DirectPage {
 
   waitForEvent(event, options = {}) {
     const { predicate, timeout = this.options.timeout } = typeof options === 'function' ? { predicate: options } : options;
-    const ms = operationTimeout(timeout);
-    const signal = this.signal;
-    const promise = this.trackStep('page.waitForEvent(' + JSON.stringify(event) + ')', () => new Promise((resolve, reject) => {
-      let timer;
-      let settled = false;
-      const finish = (err, value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.off(event, receive);
-        this.off('close', closed);
-        this.off('crash', crashed);
-        this.client.off('disconnect', closed);
-        signal?.removeEventListener('abort', abort);
-        if (event === 'filechooser' && !this.listenerCount(event) && !this.isClosed()) {
-          void super.send('Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
-        }
-        if (err !== null) reject(err);
-        else resolve(value);
-      };
-      const receive = async value => {
-        try { if (!predicate || await predicate(value)) finish(null, value); }
-        catch (error) { finish(error); }
-      };
-      const closed = () => finish(new Error('Page closed while waiting for event: ' + event));
-      const crashed = () => finish(new Error('Page crashed while waiting for event: ' + event));
-      const abort = () => finish(signal.reason);
-      if (this.isClosed()) return closed();
-      if (signal?.aborted) return abort();
-      this.on(event, receive);
-      if (event !== 'close') this.once('close', closed);
-      if (event !== 'crash') this.once('crash', crashed);
-      this.client.once('disconnect', closed);
-      signal?.addEventListener('abort', abort, { once: true });
-      if (ms) timer = setTimeout(() => finish(new Error('Timed out waiting for event: ' + event)), ms);
-      if (event === 'download') {
-        this.#tainted = true;
-        try { this.enableDownloads().catch(finish); }
-        catch (error) { finish(error); }
-      }
-      if (event === 'filechooser') {
-        this.#tainted = true;
-        this.send('Page.setInterceptFileChooserDialog', { enabled: true }).catch(finish);
-      }
-      if (event === 'response') {
-        try { this.#ensureNetwork().catch(finish); }
-        catch (error) { finish(error); }
-      }
-    }));
+    const closed = () => new Error(closedMessage(this.closeReason));
+    const promise = this.trackStep('page.waitForEvent(' + JSON.stringify(event) + ')', () => {
+      if (this.isClosed()) throw closed();
+      const { promise, fail } = waitForEvent(this, event, {
+        predicate, timeout, signal: options.signal, scope: this.signal,
+        failures: [[this, 'close', closed], [this, 'crash', () => new Error('Page crashed')], [this.client, 'disconnect', closed]],
+        settled: () => {
+          if (event === 'filechooser' && !this.listenerCount(event) && !this.isClosed()) {
+            void super.send('Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
+          }
+        },
+      });
+      void this.#enableEvent(event).catch(fail);
+      return promise;
+    });
     void promise.catch(() => {});
     return promise;
+  }
+
+  async #enableEvent(event) {
+    if (event === 'download') {
+      this.#tainted = true;
+      await this.enableDownloads();
+    } else if (event === 'filechooser') {
+      this.#tainted = true;
+      await this.send('Page.setInterceptFileChooserDialog', { enabled: true });
+    } else if (event === 'response') await this.#ensureNetwork();
   }
 
   async #addInitScript(source) {
@@ -2187,7 +2224,7 @@ export class Page extends DirectPage {
     }, timeout, 'Timed out waiting for function', this.signal, true)).value);
   }
 
-  setContent(html, { timeout = this.options.timeout } = {}) {
+  setContent(html, { timeout = this.navigationTimeout } = {}) {
     return this.trackStep('page.setContent()', async () => {
       await this.#ensureNetwork();
       this.#domContentLoaded = false;
@@ -2214,7 +2251,7 @@ export class Page extends DirectPage {
     this.#lastNetworkActivity = performance.now();
   }
 
-  waitForLoadState(state = 'load', { timeout = this.options.timeout } = {}) {
+  waitForLoadState(state = 'load', { timeout = this.navigationTimeout } = {}) {
     return this.trackStep('page.waitForLoadState(' + state + ')', async () => {
       if (!['load', 'domcontentloaded', 'networkidle'].includes(state)) throw new TypeError('Unknown load state: ' + state);
       if (state === 'networkidle') await this.#ensureNetwork();
@@ -2233,7 +2270,7 @@ export class Page extends DirectPage {
     });
   }
 
-  async waitForURL(url, { timeout = this.options.timeout, waitUntil = 'load' } = {}) {
+  async waitForURL(url, { timeout = this.navigationTimeout, waitUntil = 'load' } = {}) {
     let matches;
     if (typeof url === 'string') {
       const current = this.url();
@@ -2295,16 +2332,19 @@ export class Page extends DirectPage {
     }
   }
 
-  goto(url, { timeout = this.options.timeout } = {}) {
+  goto(url, { timeout = this.navigationTimeout } = {}) {
     return this.trackStep('page.goto()', async () => {
       await this.#ensureMotionTracker().catch(() => {});
       return this.#navigationResponse(() => super.goto(this.options.baseURL ? new URL(url, this.options.baseURL).href : url, { timeout }));
     });
   }
 
-  reload({ timeout = this.options.timeout } = {}) {
+  reload({ timeout = this.navigationTimeout } = {}) {
     return this.trackStep('page.reload()', () => this.#navigationResponse(() => super.reload({ timeout })));
   }
+
+  goBack({ timeout = this.navigationTimeout } = {}) { return super.goBack({ timeout }); }
+  goForward({ timeout = this.navigationTimeout } = {}) { return super.goForward({ timeout }); }
 
   content() {
     return this.evaluate(() => (document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '')
@@ -2370,8 +2410,8 @@ export class Locator {
   }
   frameLocator(selector) { return this.locator(selector).contentFrame(); }
   contentFrame() { return new FrameLocator(this.page, this.selectors); }
-  getByRole(role, { name, exact, includeHidden } = {}) {
-    return this.#add('role', role, { name: name === undefined ? undefined : textQuery(name, exact), includeHidden });
+  getByRole(role, { name, exact, includeHidden, level } = {}) {
+    return this.#add('role', role, { name: name === undefined ? undefined : textQuery(name, exact), includeHidden, level });
   }
   getByLabel(text, { exact } = {}) { return this.#add('label', textQuery(text, exact)); }
   getByText(text, { exact } = {}) { return this.#add('text', textQuery(text, exact)); }
@@ -2400,7 +2440,7 @@ export class Locator {
       const state = this.#unique(await probe(remaining));
       step.reason = state.reason ?? (state.count === 0 ? 'element not found' : undefined);
       return step.reason === undefined ? state : undefined;
-    }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + step.reason, this.page.signal);
+    }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + (step.reason ?? 'the page did not respond'), this.page.signal);
   }
 
   #find(operation, value, { timeout = this.page.options.timeout, readKey } = {}, step) {
@@ -2523,7 +2563,7 @@ export class Locator {
       if (result.objectId) return { objectId: result.objectId, sessionId: result.sessionId };
       this.#unique({ count: result.value });
       step.reason = 'element not found';
-    }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + step.reason, this.page.signal);
+    }, timeout, () => 'Timed out waiting for ' + step.label + ': ' + (step.reason ?? 'the page did not respond'), this.page.signal);
   }
 
   evaluate(fn, arg, { timeout = this.page.options.timeout } = {}) {
