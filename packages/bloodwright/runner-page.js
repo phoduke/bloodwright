@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { DirectPage, modifierMask } from './direct-session.js';
 import { operationTimeout } from './launcher.js';
 import { matchesAriaSnapshot, parseAriaSnapshot } from './runner-aria.js';
-import { PageRoutes } from './runner-route.js';
+import { globUrlMatcher, PageRoutes } from './runner-route.js';
 import { assertions } from './runner-config.js';
 import { Clock } from './runner-clock.js';
 import { hasFrameSelector, inspectAcrossFrames } from './runner-frames.js';
@@ -1267,6 +1267,7 @@ export class Page extends DirectPage {
   #childRuntimeEnabled = new Set();
   #network;
   #requests = new Map();
+  #pendingResponses = new Map();
   #networkLoader;
   #domContentLoaded = false;
   #lastNetworkActivity = performance.now();
@@ -1334,9 +1335,26 @@ export class Page extends DirectPage {
         for (const [id, request] of this.#requests) {
           if (request.frameId === params.frameId) removed = this.#requests.delete(id) || removed;
         }
+        for (const [id, pending] of this.#pendingResponses) {
+          if (pending.frameId === params.frameId) {
+            pending.resolve(false);
+            this.#pendingResponses.delete(id);
+          }
+        }
         if (removed && !this.#requests.size) this.#lastNetworkActivity = performance.now();
-      } else if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
+      } else if (method === 'Network.responseReceived') {
+        if (this.listenerCount('response')) {
+          let resolve;
+          const finished = new Promise(done => { resolve = done; });
+          this.#pendingResponses.get(params.requestId)?.resolve(false);
+          this.#pendingResponses.set(params.requestId, { resolve, frameId: params.frameId });
+          this.emit('response', this.#response(params.requestId, params.response, finished));
+        }
+      }
+      if (method === 'Network.loadingFinished' || method === 'Network.loadingFailed') {
         if (this.#requests.delete(params.requestId) && !this.#requests.size) this.#lastNetworkActivity = performance.now();
+        this.#pendingResponses.get(params.requestId)?.resolve(method === 'Network.loadingFinished');
+        this.#pendingResponses.delete(params.requestId);
       }
       if (method === 'Page.loadEventFired') this.emit('load', this);
       else if (method === 'Page.domContentEventFired') {
@@ -1595,6 +1613,8 @@ export class Page extends DirectPage {
 
   dispose() {
     if (this.isClosed()) return;
+    for (const pending of this.#pendingResponses.values()) pending.resolve(false);
+    this.#pendingResponses.clear();
     this.routing.dispose();
     super.dispose();
     this.emit('close', this);
@@ -1764,6 +1784,41 @@ export class Page extends DirectPage {
     return delay(operationTimeout(timeout), undefined, { signal: this.signal });
   }
 
+  #response(requestId, { url, status, statusText, headers }, finished) {
+    const names = Object.fromEntries(Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
+    let bytes;
+    const body = () => bytes ??= (async () => {
+      if (!await finished) throw new Error('Response body is unavailable: the request failed');
+      const result = await this.send('Network.getResponseBody', { requestId });
+      return Buffer.from(result.body, result.base64Encoded ? 'base64' : 'utf8');
+    })();
+    return {
+      url: () => url, status: () => status, statusText: () => statusText || STATUS_CODES[status] || '',
+      ok: () => status >= 200 && status < 300,
+      headers: () => ({ ...names }), allHeaders: async () => ({ ...names }),
+      headerValue: async name => Object.hasOwn(names, name.toLowerCase()) ? names[name.toLowerCase()] : null,
+      body, text: async () => (await body()).toString(), json: async () => JSON.parse((await body()).toString()),
+    };
+  }
+
+  waitForResponse(urlOrPredicate, { timeout = this.options.timeout } = {}) {
+    let predicate;
+    if (typeof urlOrPredicate === 'function') predicate = urlOrPredicate;
+    else if (typeof urlOrPredicate === 'string') {
+      const match = globUrlMatcher(urlOrPredicate, this.options.baseURL);
+      predicate = response => match(response.url());
+    } else if (urlOrPredicate instanceof RegExp) {
+      const pattern = new RegExp(urlOrPredicate);
+      predicate = response => {
+        pattern.lastIndex = 0;
+        return pattern.test(response.url());
+      };
+    } else throw new TypeError('waitForResponse expects a URL string, RegExp or predicate function');
+    const promise = this.trackStep('page.waitForResponse()', () => this.waitForEvent('response', { predicate, timeout }));
+    void promise.catch(() => {});
+    return promise;
+  }
+
   waitForEvent(event, options = {}) {
     const { predicate, timeout = this.options.timeout } = typeof options === 'function' ? { predicate: options } : options;
     const ms = operationTimeout(timeout);
@@ -1809,6 +1864,10 @@ export class Page extends DirectPage {
       if (event === 'filechooser') {
         this.#tainted = true;
         this.send('Page.setInterceptFileChooserDialog', { enabled: true }).catch(finish);
+      }
+      if (event === 'response') {
+        try { this.#ensureNetwork().catch(finish); }
+        catch (error) { finish(error); }
       }
     }));
     void promise.catch(() => {});
@@ -2329,6 +2388,16 @@ const sync = {
   toBeFalsy: actual => !actual,
   toMatch: (actual, expected) => expected instanceof RegExp ? new RegExp(expected).test(actual) : actual.includes(expected),
   toHaveLength: (actual, expected) => actual.length === expected,
+  toHaveProperty: (actual, keyPath, ...expected) => {
+    const path = parsePropertyPath(keyPath);
+    if (!path.length) return false;
+    let value = actual;
+    for (const key of path) {
+      if (value === null || value === undefined || !(key in Object(value))) return false;
+      value = value[key];
+    }
+    return expected.length === 0 || equals(value, expected[0]);
+  },
   toBeNull: actual => actual === null,
   toBeDefined: actual => actual !== undefined,
   toBeUndefined: actual => actual === undefined,
@@ -2367,6 +2436,35 @@ const sync = {
     return matchesObject(actual, expected);
   },
 };
+
+function parsePropertyPath(keyPath) {
+  if (Array.isArray(keyPath)) return keyPath.map(String);
+  if (typeof keyPath !== 'string') throw new TypeError('toHaveProperty expects a string or array key path');
+  if (keyPath === '') return [''];
+  const keys = [];
+  let i = 0;
+  while (i < keyPath.length) {
+    if (keyPath[i] === '.') { i++; continue; }
+    if (keyPath[i] === '[') {
+      i++;
+      const quote = keyPath[i] === '"' || keyPath[i] === "'" ? keyPath[i++] : '';
+      let key = '';
+      while (i < keyPath.length) {
+        if (quote && keyPath[i] === '\\' && i + 1 < keyPath.length) { key += keyPath[++i]; i++; }
+        else if (quote ? keyPath[i] === quote : keyPath[i] === ']') break;
+        else key += keyPath[i++];
+      }
+      if (quote && keyPath[i] === quote) i++;
+      if (keyPath[i] === ']') i++;
+      keys.push(key);
+    } else {
+      let key = '';
+      while (i < keyPath.length && keyPath[i] !== '.' && keyPath[i] !== '[') key += keyPath[i++];
+      keys.push(key);
+    }
+  }
+  return keys;
+}
 
 function numeric(value) {
   if (typeof value !== 'number' && typeof value !== 'bigint') throw new TypeError('Expected a number: ' + format(value));
@@ -2481,7 +2579,9 @@ export function expect(actual, negated = false, signal) {
   return {
     get not() { return expect(actual, !negated, signal); },
     ...Object.fromEntries(Object.entries(sync).map(([name, probe]) => [name, (...args) => {
-      if (Boolean(probe(actual, ...args)) === negated) throw new Error(message(name, args[0]));
+      if (Boolean(probe(actual, ...args)) === negated) {
+        throw new Error(message(name, args.length > 1 ? args : args[0]));
+      }
     }])),
     ...(typeof actual === 'function' ? { toPass: options => toPass(actual, negated, signal, options) } : {}),
     ...(locator ? {
@@ -2542,14 +2642,13 @@ function pollValue(probe, options, negated) {
   return {
     get not() { return pollValue(probe, options, !negated); },
     ...Object.fromEntries(Object.entries(sync).map(([name, matcher]) => [name, async (...args) => {
-      const [expected] = args;
       let actual;
       await poll(async () => {
         actual = await probe();
         try { return Boolean(matcher(actual, ...args)) !== negated || undefined; }
         catch { return undefined; }
       }, timeout, () => (message ? message + ': ' : '') + 'Expected polled ' + format(actual) + ' '
-        + (negated ? 'not ' : '') + name + (expected === undefined ? '' : ' ' + format(expected)), undefined, true);
+        + (negated ? 'not ' : '') + name + (args.length === 0 ? '' : ' ' + format(args.length > 1 ? args : args[0])), undefined, true);
     }])),
   };
 }
